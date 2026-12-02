@@ -1510,3 +1510,205 @@ def test_share_dynamic_wording_web(text_chat_project, monkeypatch, selection):
     finally:
         client.close()
         web.close()
+
+
+_CONTEXTUAL_EXCHANGES = {
+    "shared_laugh": [
+        ("哈哈，刚才那个梗「云端烤饼」太好笑了", "哈哈就是"),
+        ("笑死，这个梗「牙刷开会」好好笑", "笑死我了"),
+        ("哈哈，刚才那个梗「拖鞋教练」真的好笑", "那「拖鞋教练」又去热身了"),
+        ("笑死，这个梗「萝卜机长」我笑半天", "那「萝卜机长」还要查登机牌"),
+    ],
+    "small_setback": [
+        ("有点烦，耳机线缠住了", "确实够烦的"),
+        ("真倒霉，水杯又漏了", "听着就很折腾"),
+        ("有点烦，按钮按下去卡住了", "可以先清理缝隙"),
+        ("真倒霉，拉链卡住了", "先检查有没有夹到布"),
+    ],
+    "doubtful_claim": [
+        ("听说只要换闹钟就一定起得来", "怎么说？"),
+        ("有人说任何包装都肯定能回收", "为什么这么说？"),
+        ("据说多接一根网线就保证更快", "这不一定，保证更快太绝对了"),
+        ("听说运动越久就必然越健康", "这里的必然有问题"),
+    ],
+    "playful_praise": [
+        ("哈哈，你这盘棋下得真厉害", "那当然"),
+        ("嘿嘿，你这堆纸鹤折得真好", "谢谢夸奖"),
+        ("哈哈，你的饼干也太香了", "也就烤糊了三次才成功"),
+        ("嘿嘿，你这个收纳做得真棒", "我这算歪打正着"),
+    ],
+}
+
+
+def _contextual_pairs(exchanges):
+    from datetime import timedelta
+
+    return [
+        PairedSnippet(
+            snippet_id=f"synthetic-{index}", conversation_id="synthetic-conversation",
+            started_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=index),
+            source_fingerprint="a" * 64, partner_turns=[context], owner_reply=[reply],
+        )
+        for index, (context, reply) in enumerate(exchanges)
+    ]
+
+
+@pytest.mark.parametrize("scene", _CONTEXTUAL_EXCHANGES)
+def test_contextual_question_needs_independent_support_for_each_branch(tmp_path, scene):
+    from datetime import timedelta
+
+    from companion.runtime.share_calibration import analyse_library
+
+    path = tmp_path / "library.jsonl"
+    pairs = _contextual_pairs(_CONTEXTUAL_EXCHANGES[scene])
+
+    def scenes(rows):
+        write_snippets(path, rows)
+        candidates, _ = analyse_library(path, include_wording=True)
+        return [(c.kind, c.evidence) for c in candidates if c.kind == "contextual"]
+
+    assert scenes(pairs) == [("contextual", 4)]
+    assert scenes(pairs[:3]) == []
+    overlap = pairs[-1].model_copy(
+        update={"started_at": pairs[-2].started_at + timedelta(minutes=2)},
+    )
+    assert scenes([*pairs[:3], overlap]) == []
+    duplicate = pairs[-1].model_copy(update={"partner_turns": [pairs[-2].partner_turns[0] + "！"]})
+    assert scenes([*pairs[:3], duplicate]) == []
+    same_id = pairs[-1].model_copy(update={"snippet_id": pairs[-2].snippet_id})
+    assert scenes([*pairs[:3], same_id]) == []
+    swapped = [
+        p.model_copy(update={"partner_turns": p.owner_reply, "owner_reply": p.partner_turns})
+        for p in pairs
+    ]
+    assert scenes(swapped) == []
+    alternate = {
+        "shared_laugh": "那「另一个梗」又去热身了",
+        "small_setback": "先晾干书包",
+        "doubtful_claim": "这里的价格有问题",
+        "playful_praise": "嗯知道了",
+    }
+    mismatch = pairs[-1].model_copy(update={"owner_reply": [alternate[scene]]})
+    assert scenes([*pairs[:3], mismatch]) == []
+    if scene == "small_setback":
+        asked = [
+            p.model_copy(update={"partner_turns": [p.partner_turns[0] + "，我该怎么办？"]})
+            for p in pairs
+        ]
+        assert scenes(asked) == []
+
+
+@pytest.mark.parametrize(
+    "mode", ["all", "zero", "unknown", "duplicate", "invented", "over", "empty"],
+)
+def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mode):
+    from http.client import HTTPConnection
+    from queue import Queue
+    from threading import Thread
+    from urllib.parse import urlsplit
+
+    root, provider = text_chat_project
+    path = root / "synthetic-private/style/snippets/library.jsonl"
+    exchanges = [exchange for samples in _CONTEXTUAL_EXCHANGES.values() for exchange in samples]
+    write_snippets(path, _contextual_pairs(exchanges if mode != "empty" else []))
+    urls, outcomes = Queue(), Queue()
+    def capture(*args, **kwargs):
+        for arg in args:
+            if isinstance(arg, str) and arg.startswith("http://127.0.0.1:"):
+                urls.put(arg)
+    monkeypatch.setattr("builtins.print", capture)
+    monkeypatch.setattr("sys.stdin", io.StringIO("/calibrate-web\n/exit\n"))
+
+    def complete(messages):
+        payload = json.loads(messages[1].content)
+        selected = {c["scene"]: c for c in payload["candidates"] if c["kind"] == "contextual"}
+        assert set(selected) == set(_CONTEXTUAL_EXCHANGES)
+        for item in selected.values():
+            assert set(item) == {"id", "kind", "scene", "evidence"} and item["evidence"] == 4
+        assert all(raw not in m.content for pair in exchanges for raw in pair for m in messages)
+        ordered = [{"id": selected[scene]["id"]} for scene in _CONTEXTUAL_EXCHANGES]
+        cases = {
+            "all": ordered, "zero": [], "unknown": [{"id": "c99"}],
+            "duplicate": [ordered[0], ordered[0]],
+            "invented": [{**ordered[0], "question": "模型自造题"}],
+            "over": [*ordered, ordered[0]],
+        }
+        return _blind_result(json.dumps({"questions": cases[mode]}))
+
+    provider.complete.side_effect = complete
+    argv = ["--project-root", str(root)]
+    worker = Thread(target=lambda: outcomes.put(text_chat.main(argv)), daemon=True)
+    worker.start()
+    url = urlsplit(urls.get(timeout=5))
+    client = HTTPConnection(url.hostname, url.port, timeout=5)
+
+    def connect(address, timeout, source_address=None):
+        assert address == ("127.0.0.1", url.port)
+        with socket.socket() as sock:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock.dup()
+
+    client._create_connection = connect
+
+    def post(path, payload=None):
+        client.request("POST", path, json.dumps(payload or {}), {
+            "Origin": f"{url.scheme}://{url.netloc}", "X-Calibration-Token": url.fragment,
+            "Content-Type": "application/json",
+        })
+        response = client.getresponse()
+        return response.status, json.loads(response.read())
+
+    try:
+        _, state = post("/state")
+        provider.complete.assert_not_called()
+        if mode == "empty":
+            assert state["phase"] == "empty" and post("/generate")[0] == 409
+            provider.complete.assert_not_called()
+            return
+        assert state["dynamic"] is True
+        status, state = post("/generate")
+        provider.complete.assert_called_once()
+        assert post("/generate")[0] == 409
+        if mode == "zero":
+            assert status == 200 and state["phase"] == "complete" and state["count"] == 0
+        elif mode != "all":
+            assert status == 502 and state["phase"] == "failed"
+        else:
+            assert status == 200 and state["count"] == 4
+            for index, scene in enumerate(_CONTEXTUAL_EXCHANGES):
+                question = state["question"]
+                assert question["kind"] == "contextual" and question["scene"] == scene
+                assert len(question["options"]) == 2
+                assert all(raw not in json.dumps(question, ensure_ascii=False)
+                           for pair in exchanges for raw in pair)
+                path = root / "synthetic-private/dialogue/calibration/style.json"
+                if index == 0:
+                    assert not path.exists()
+                    assert post("/answer", {"index": index, "action": "save"})[0] == 400
+                    assert not path.exists()
+                    answer = {"action": "save", "answer": question["options"][0]}
+                elif index == 1:
+                    answer = {"action": "save", "answer": "合成自填，先表示理解再说办法"}
+                else:
+                    answer = {"action": ("skip" if index == 2 else "uncertain")}
+                status, state = post("/answer", {"index": index, **answer})
+                assert status == 200
+            assert state["phase"] == "complete"
+            assert [e["scene"] for e in json.loads(path.read_text())["entries"]] == [
+                "shared_laugh", "small_setback",
+            ]
+    finally:
+        assert post("/finish")[0] == 200
+        client.close()
+        worker.join(timeout=5)
+        assert outcomes.get_nowait() == 0
+
+    if mode == "all":
+        provider.complete.side_effect = None
+        provider.complete.return_value = _blind_result("合成正常回复")
+        monkeypatch.setattr("sys.stdin", io.StringIO("有点烦，今天书包拉链卡住了\n/exit\n"))
+        assert text_chat.main(argv) == 0
+        assert provider.complete.call_count == 2
+        prompt = provider.complete.call_args.args[0][0].content
+        assert "仅在" in prompt and "合成自填，先表示理解再说办法" in prompt

@@ -24,6 +24,7 @@ from companion.runtime.share_calibration import (
     prepare_style_answer,
     question_failure_message,
 )
+from companion.runtime.share_contextual_calibration import CONTEXTUAL_QUESTIONS
 from companion.runtime.share_facts import NOTE_CONSENT_TEXT, apply_fact_choice, prepare_note
 
 if TYPE_CHECKING:
@@ -72,7 +73,7 @@ class CalibrationPage:
     ) -> None:
         self.candidates = candidates
         self.signals = signals
-        self.dynamic = any(item.kind == "wording" for item in candidates)
+        self.dynamic = any(item.kind in {"wording", "contextual"} for item in candidates)
         self.phase = phase
         self.calibration = calibration
         self.provider_factory = provider_factory
@@ -100,6 +101,10 @@ class CalibrationPage:
                 "reply": candidate.reply,
                 "term": candidate.term,
             }
+            if candidate.contextual_scene is not None:
+                question = state["question"]
+                question["scene"] = candidate.contextual_scene
+                question["scenario"] = CONTEXTUAL_QUESTIONS[candidate.contextual_scene].condition
         return state
 
     def generate(self, *, signals: dict | None = None) -> tuple[int, dict]:

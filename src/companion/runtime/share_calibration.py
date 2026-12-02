@@ -39,6 +39,11 @@ from companion.runtime.private_paths import (
     ensure_private_directory,
     reject_link_ancestors,
 )
+from companion.runtime.share_contextual_calibration import (
+    CONTEXTUAL_QUESTIONS,
+    ContextualScene,
+    contextual_support,
+)
 from companion.runtime.share_facts import confirm_fact
 
 if TYPE_CHECKING:
@@ -161,7 +166,15 @@ class Wording(BaseModel):
     answer: Answer
 
 
-Addition = Rule | Joke | Wording
+class ContextualRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: Literal["contextual"] = "contextual"
+    scene: ContextualScene
+    answer: Answer
+
+
+Addition = Rule | Joke | Wording | ContextualRule
 
 
 class Additions(BaseModel):
@@ -210,12 +223,13 @@ class DynamicQuestions(BaseModel):
 
 @dataclass(frozen=True)
 class Candidate:
-    kind: Literal["followup", "closure", "joke", "fact", "wording"]
+    kind: Literal["followup", "closure", "joke", "fact", "wording", "contextual"]
     context: str
     reply: str
     term: str = ""
     scene: _WordingScene | None = None
     evidence: int = 0
+    contextual_scene: ContextualScene | None = None
 
 
 def analyse_library(
@@ -276,6 +290,12 @@ def analyse_library(
     preferred = list(first_per_scene.values())
     preferred.extend(item for item in ranked_wording if item != first_per_scene[item.scene])
     selected.extend(preferred[:_MAX_WORDING_CANDIDATES])
+    if include_wording:
+        for scene, count in contextual_support(pairs or []).items():
+            example = CONTEXTUAL_QUESTIONS[scene].example
+            selected.append(Candidate(
+                "contextual", example, "", evidence=count, contextual_scene=scene,
+            ))
     signals = {
         "pairs": lengths.total(),
         "reply_length": dict(lengths),
@@ -290,6 +310,8 @@ def find_candidates(library: Path) -> list[Candidate]:
 
 
 def _key(entry: Addition) -> tuple[str, ...]:
+    if isinstance(entry, ContextualRule):
+        return entry.kind, entry.scene
     if isinstance(entry, Wording):
         return entry.kind, entry.scene, entry.term
     return entry.kind, entry.term if isinstance(entry, Joke) else ""
@@ -380,6 +402,9 @@ class ShareCalibration:
                     f"- 仅在「{cue.label}」时参考「{entry.term}」表示「{cue.common}」的用法。"
                     f"用户确认：「{entry.answer}」。"
                 )
+            elif isinstance(entry, ContextualRule):
+                condition = CONTEXTUAL_QUESTIONS[entry.scene].condition
+                lines.append(f"- 仅在「{condition}」时参考。用户确认的做法是「{entry.answer}」。")
             elif isinstance(entry, Rule):
                 lines.append(f"- {style_rule_text(entry)}")
             else:
@@ -484,6 +509,8 @@ def prepare_style_answer(
     answer: str,
     permission: Literal["understand_only", "allowed"] | None = None,
 ) -> Addition:
+    if candidate.contextual_scene is not None and permission is None:
+        return ContextualRule(scene=candidate.contextual_scene, answer=answer)
     if candidate.kind == "wording" and candidate.scene is not None and permission is None:
         return Wording(scene=candidate.scene, term=candidate.term, answer=answer)
     if candidate.kind == "joke" and permission is not None:
@@ -551,8 +578,9 @@ def generate_dynamic_questions(
     pool = {f"c{index}": item for index, item in enumerate(candidates, 1)}
     features = [
         {
-            "id": identifier, "kind": item.kind, "scene": item.scene or item.kind,
-            "evidence": item.evidence if item.kind == "wording"
+            "id": identifier, "kind": item.kind,
+            "scene": item.contextual_scene or item.scene or item.kind,
+            "evidence": item.evidence if item.kind in {"wording", "contextual"}
             else signals["candidate_signals"][item.kind],
         }
         for identifier, item in pool.items()
@@ -560,7 +588,8 @@ def generate_dynamic_questions(
     instructions = (
         '只输出 JSON 对象 {"questions": [...]}。依据匿名场景、证据计数和回复统计，'
         "按优先级选择最多 4 个不同候选，也可给空数组。证据相近时优先覆盖不同场景。"
-        "wording 仅返回 id，本机根据证据生成题文和选项。其余各返回 id、question、options。"
+        "wording 和 contextual 仅返回 id，题文和选项由本机提供。"
+        "其余各返回 id、question、options。"
         "followup 问何时追问，closure 问何时收尾，joke 问占位词含义，各给两个不同的通用选项。"
         "fact 只问是否需确认本机所示事项，options 为空。"
         "问题和选项各限 40 字，不要猜测用户信息、具体事件或原词。"
@@ -579,9 +608,12 @@ def generate_dynamic_questions(
     chosen = [pool[identifier] for identifier in ids]
     questions = []
     for candidate, item in zip(chosen, selection, strict=True):
-        if candidate.scene is not None:
-            if item.model_fields_set != {"id"}:
-                raise ValueError("wording question must be rendered locally")
+        if candidate.kind in {"wording", "contextual"} and item.model_fields_set != {"id"}:
+            raise ValueError("local question must be rendered locally")
+        if candidate.contextual_scene is not None:
+            local = CONTEXTUAL_QUESTIONS[candidate.contextual_scene]
+            question = Question(question=local.question, options=list(local.options))
+        elif candidate.scene is not None:
             cue = _WORDING_SCENES[candidate.scene]
             question = Question(
                 question=f"在{cue.label}时，会用『{candidate.term}』表示『{cue.common}』吗？",

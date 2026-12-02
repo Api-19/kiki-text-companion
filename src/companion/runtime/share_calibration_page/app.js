@@ -81,7 +81,11 @@ function renderQuestion() {
   statusPanel.hidden = true;
   work.hidden = false;
   const {question, count, index} = state;
+  const contextual = question.kind === "contextual";
+  byId("context-title").textContent = contextual ? "虚构情境示例" : "本机对照片段";
   byId("context").textContent = question.context;
+  byId("reply-label").hidden = contextual;
+  byId("reply").hidden = contextual;
   byId("reply").textContent = question.reply;
   const uncertainty = byId("uncertainty");
   uncertainty.hidden = !state.uncertainty;
@@ -143,7 +147,7 @@ function renderQuestion() {
           preview.textContent = rejected ? "本题不会保存用词规则。" :
             `确认此用法后会按你的回答保存。「${answer}」`;
         } else {
-          preview.textContent = `仅在与「${question.context}」相似的场景参考。` +
+          preview.textContent = `仅在与「${question.scenario || question.context}」相似的场景参考。` +
             `对于「${question.question}」，你确认的做法是「${answer}」。`;
         }
       };
