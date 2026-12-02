@@ -1462,6 +1462,7 @@ def test_guided_first_setup_opens_questions_before_chat(
             assert "合成私文" not in prompt and SYNTHETIC_KEY not in prompt
             questions = [
                 {
+                    "id": item["id"],
                     "question": "合成问题需要追问吗？",
                     "options": [] if item["kind"] == "fact" else ["追问", "先回应"],
                 }

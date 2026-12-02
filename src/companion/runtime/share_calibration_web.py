@@ -18,9 +18,9 @@ from companion.dialogue.usage import UsageLedgerError
 from companion.memory.errors import MemoryAuthorizationError, MemoryServiceError
 from companion.privacy.paired_snippets import ActiveSnippetReadError
 from companion.runtime.share_calibration import (
+    MAX_DYNAMIC_QUESTIONS,
     analyse_library,
     generate_dynamic_questions,
-    generate_questions,
     prepare_style_answer,
     question_failure_message,
 )
@@ -50,7 +50,7 @@ _CSP = (
 class AnswerRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    index: int = Field(ge=0, le=3)
+    index: int = Field(ge=0, lt=MAX_DYNAMIC_QUESTIONS)
     action: Literal["save", "skip", "uncertain", "decline"]
     answer: str = Field(default="", max_length=500)
     permission: Literal["allowed", "understand_only"] | None = None
@@ -73,7 +73,6 @@ class CalibrationPage:
     ) -> None:
         self.candidates = candidates
         self.signals = signals
-        self.dynamic = any(item.kind in {"wording", "contextual"} for item in candidates)
         self.phase = phase
         self.calibration = calibration
         self.provider_factory = provider_factory
@@ -88,7 +87,7 @@ class CalibrationPage:
 
     def state(self) -> dict:
         state = {"phase": self.phase, "count": len(self.candidates), "index": self.index}
-        if self.phase == "ready" and self.dynamic:
+        if self.phase == "ready":
             state["dynamic"] = True
         if self.uncertainty is not None:
             state["uncertainty"] = self.uncertainty
@@ -107,20 +106,14 @@ class CalibrationPage:
                 question["scenario"] = CONTEXTUAL_QUESTIONS[candidate.contextual_scene].condition
         return state
 
-    def generate(self, *, signals: dict | None = None) -> tuple[int, dict]:
+    def generate(self) -> tuple[int, dict]:
         if self.phase != "ready":
             return 409, {"message": "本轮无法再次出题。"}
         self.phase = "failed"
         try:
-            provider = self.provider_factory()
-            if self.dynamic:
-                self.candidates, self.questions = generate_dynamic_questions(
-                    self.candidates, provider, self.ledger, signals=self.signals,
-                )
-            else:
-                self.questions, self.uncertainty = generate_questions(
-                    self.candidates, provider, self.ledger, signals=signals,
-                )
+            self.candidates, self.questions, self.uncertainty = generate_dynamic_questions(
+                self.candidates, self.provider_factory(), self.ledger, signals=self.signals,
+            )
         except (ProviderError, UsageLedgerError, ValueError) as error:
             return 502, {"message": question_failure_message(error), **self.state()}
         if not self.questions:
@@ -308,10 +301,9 @@ class _Handler(BaseHTTPRequestHandler):
 class CalibrationWeb:
     """A started calibration page that can run in a background thread."""
 
-    def __init__(self, page: CalibrationPage, server: _Server, signals: dict) -> None:
+    def __init__(self, page: CalibrationPage, server: _Server) -> None:
         self.page = page
         self.server = server
-        self.signals = signals
         self.url = f"{server.origin}/#{server.token}"
 
     @property
@@ -319,9 +311,7 @@ class CalibrationWeb:
         return self.page.closed
 
     def generate(self) -> tuple[int, dict]:
-        if self.page.phase != "ready":
-            return 409, {"message": "本轮无法再次出题。"}
-        return self.page.generate(signals=self.signals)
+        return self.page.generate()
 
     def serve(self) -> None:
         try:
@@ -356,7 +346,7 @@ def start_web_calibration(
         provider_factory=provider_factory, ledger=ledger, facts=facts,
         user_id=user_id,
     )
-    return CalibrationWeb(page, _Server(page), signals)
+    return CalibrationWeb(page, _Server(page))
 
 
 def run_web_calibration(

@@ -121,7 +121,8 @@ _WORDING_SCENES: dict[_WordingScene, _WordingCue] = {
         r"(?:我)?(?:先(?:撤|闪|走|下线|去忙)(?:了)?|下次聊|回头聊|改天聊|拜拜)",
     ),
 }
-_MAX_WORDING_CANDIDATES = len(_WORDING_SCENES)
+MAX_DYNAMIC_QUESTIONS = 20
+_MAX_WORDING_CANDIDATES = MAX_DYNAMIC_QUESTIONS
 _STANDARD_WORDING = {cue.common for cue in _WORDING_SCENES.values()} | {
     "好", "收到", "明白", "了解", "知道了",
 }
@@ -218,7 +219,8 @@ class DynamicSelection(BaseModel):
 class DynamicQuestions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    questions: Annotated[list[DynamicSelection], Field(max_length=4)]
+    questions: Annotated[list[DynamicSelection], Field(max_length=MAX_DYNAMIC_QUESTIONS)]
+    uncertainty: Answer | None = None
 
 
 @dataclass(frozen=True)
@@ -574,7 +576,7 @@ def generate_questions(
 def generate_dynamic_questions(
     candidates: list[Candidate], provider: DialogueProvider, ledger: MonthlyUsageLedger,
     *, signals: dict,
-) -> tuple[list[Candidate], list[Question]]:
+) -> tuple[list[Candidate], list[Question], str | None]:
     pool = {f"c{index}": item for index, item in enumerate(candidates, 1)}
     features = [
         {
@@ -587,7 +589,10 @@ def generate_dynamic_questions(
     ]
     instructions = (
         '只输出 JSON 对象 {"questions": [...]}。依据匿名场景、证据计数和回复统计，'
-        "按优先级选择最多 4 个不同候选，也可给空数组。证据相近时优先覆盖不同场景。"
+        f"按回答的信息价值排序，最多选择 {MAX_DYNAMIC_QUESTIONS} 个不同候选，可给空数组。"
+        "只问有证据且用户作答能消除重要不确定性的问题。已由证据确定、证据不足、"
+        "价值低、语义重复或用途重叠的候选请跳过，保留最有价值的一项。"
+        "证据相近时优先覆盖不同场景。可选 uncertainty 概括有待确认的触发条件（至多 160 字）。"
         "wording 和 contextual 仅返回 id，题文和选项由本机提供。"
         "其余各返回 id、question、options。"
         "followup 问何时追问，closure 问何时收尾，joke 问占位词含义，各给两个不同的通用选项。"
@@ -600,8 +605,9 @@ def generate_dynamic_questions(
             role="user", content=json.dumps({"signals": signals, "candidates": features}),
         ),
     )
-    text = _request_question_json(messages, provider, ledger)
-    selection = DynamicQuestions.model_validate_json(text).questions
+    text = _request_question_json(messages, provider, ledger, max_chars=7_000)
+    analysis = DynamicQuestions.model_validate_json(text)
+    selection = analysis.questions
     ids = [item.id for item in selection]
     if len(set(ids)) != len(ids) or not all(identifier in pool for identifier in ids):
         raise ValueError("invalid candidate selection")
@@ -629,11 +635,12 @@ def generate_dynamic_questions(
                 raise ValueError("question does not match candidate")
             question = Question(question=item.question, options=options)
         questions.append(question)
-    return chosen, questions
+    return chosen, questions, analysis.uncertainty
 
 
 def _request_question_json(
     messages: tuple[PromptMessage, ...], provider: DialogueProvider, ledger: MonthlyUsageLedger,
+    *, max_chars: int = 3_000,
 ) -> str:
     now = datetime.now(UTC)
     reservation, = ledger.reserve(1, now)
@@ -649,7 +656,7 @@ def _request_question_json(
             ledger.cancel_unused(reservation, now)
         else:
             ledger.settle(reservation, result.usage if result else None, now)
-    if len(result.text) > 3_000:
+    if len(result.text) > max_chars:
         raise ValueError("question batch too large")
     text = result.text.strip()
     fenced = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", text, re.IGNORECASE | re.DOTALL)

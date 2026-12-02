@@ -863,9 +863,10 @@ def test_share_calibration_web_uses_chat_session(
         {"question": "这句话在这里是什么意思？<b>", "options": ["重来", "等会儿"]},
         {"question": "需要记住吗？", "options": []},
     ]
+    selections = [{"id": f"c{index}", **q} for index, q in enumerate(questions, 1)]
     usage = ProviderUsage(prompt_tokens=8, completion_tokens=4, total_tokens=12)
     provider.complete.side_effect = [
-        ProviderResult(text=json.dumps(questions, ensure_ascii=False), usage=usage),
+        ProviderResult(text=json.dumps({"questions": selections}, ensure_ascii=False), usage=usage),
         *[ProviderResult(text="合成正常回复", usage=usage) for _ in range(4)],
     ]
     settings = load_settings(root)
@@ -1598,8 +1599,24 @@ def test_contextual_question_needs_independent_support_for_each_branch(tmp_path,
         assert scenes(asked) == []
 
 
+_CAP20_WORDING = [
+    ("我准备睡觉了", "明早有事我先睡", ("晚安啦", "安安", "好梦呀")),
+    ("我发给你这本册子", "时间就这样定了", ("收到哇", "明白啦", "好嘞")),
+    ("刚上线跟你打个招呼", "我们总算又见面了", ("嗨呀", "哈喽", "好久不见")),
+    ("等我有空再回", "现在先离开晚点回", ("回个声呗", "吱一声", "冒个泡")),
+    ("跟你说刚才的事", "这个消息后来有进展", ("然后呢", "后来咋样呀")),
+    ("我帮你拿到了", "替你处理好了", ("多谢喽", "谢谢你")),
+    ("你把东西弄错了", "你刚才迟到了", ("抱歉啦", "我错了")),
+    ("要不要一起去", "这次邀请你来活动", ("先不去啦",)),
+    ("那今天先聊到这", "我有事先下线", ("先撤喽", "回头聊")),
+]
+
+
 @pytest.mark.parametrize(
-    "mode", ["all", "zero", "unknown", "duplicate", "invented", "over", "empty"],
+    "mode", [
+        "all", "zero", "unknown", "duplicate", "invented", "empty",
+        "legacy_zero", "legacy_subset", "twenty", "twenty_one",
+    ],
 )
 def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mode):
     from http.client import HTTPConnection
@@ -1610,6 +1627,17 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
     root, provider = text_chat_project
     path = root / "synthetic-private/style/snippets/library.jsonl"
     exchanges = [exchange for samples in _CONTEXTUAL_EXCHANGES.values() for exchange in samples]
+    large = mode in {"twenty", "twenty_one"}
+    legacy = mode in {"legacy_zero", "legacy_subset"}
+    if large:
+        exchanges = [
+            (context, term)
+            for first, second, terms in _CAP20_WORDING
+            for term in terms
+            for context in (first, second)
+        ]
+    elif legacy:
+        exchanges = [("合成日程已经定下", "行"), ("合成新话题还有进展", "然后发生了什么？")]
     write_snippets(path, _contextual_pairs(exchanges if mode != "empty" else []))
     urls, outcomes = Queue(), Queue()
     def capture(*args, **kwargs):
@@ -1621,7 +1649,28 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
 
     def complete(messages):
         payload = json.loads(messages[1].content)
-        selected = {c["scene"]: c for c in payload["candidates"] if c["kind"] == "contextual"}
+        items = payload["candidates"]
+        prompt = messages[0].content
+        assert all(rule in prompt for rule in ("信息价值", "证据不足", "语义重复", "可给空数组"))
+        assert all(set(c) == {"id", "kind", "scene", "evidence"} for c in items)
+        assert all(raw not in messages[1].content for pair in exchanges for raw in pair)
+        if large:
+            ordered = [{"id": item["id"]} for item in items if item["kind"] == "wording"]
+            assert len(ordered) == 20
+            assert len({item["scene"] for item in items if item["kind"] == "wording"}) == 9
+            if mode == "twenty_one":
+                closure = next(item for item in items if item["kind"] == "closure")
+                ordered.append({
+                    "id": closure["id"], "question": "何时收尾？", "options": ["回", "停"],
+                })
+            return _blind_result(json.dumps({"questions": ordered}))
+        if legacy:
+            assert [item["kind"] for item in items] == ["followup", "closure"]
+            subset = [{"id": items[1]["id"], "question": "何时收尾？", "options": ["回", "停"]}]
+            return _blind_result(json.dumps({
+                "questions": subset if mode == "legacy_subset" else [],
+            }))
+        selected = {c["scene"]: c for c in items if c["kind"] == "contextual"}
         assert set(selected) == set(_CONTEXTUAL_EXCHANGES)
         for item in selected.values():
             assert set(item) == {"id", "kind", "scene", "evidence"} and item["evidence"] == 4
@@ -1631,7 +1680,6 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
             "all": ordered, "zero": [], "unknown": [{"id": "c99"}],
             "duplicate": [ordered[0], ordered[0]],
             "invented": [{**ordered[0], "question": "模型自造题"}],
-            "over": [*ordered, ordered[0]],
         }
         return _blind_result(json.dumps({"questions": cases[mode]}))
 
@@ -1670,8 +1718,25 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
         status, state = post("/generate")
         provider.complete.assert_called_once()
         assert post("/generate")[0] == 409
-        if mode == "zero":
+        if mode in {"zero", "legacy_zero"}:
             assert status == 200 and state["phase"] == "complete" and state["count"] == 0
+        elif mode == "legacy_subset":
+            assert status == 200 and state["count"] == 1 and state["question"]["kind"] == "closure"
+            assert post("/answer", {"index": 0, "action": "skip"})[1]["phase"] == "complete"
+        elif mode == "twenty":
+            assert status == 200 and state["count"] == 20
+            terms = set()
+            for index in range(20):
+                assert state["phase"] == "active" and state["index"] == index
+                question = state["question"]
+                assert question["kind"] == "wording" and question["term"] in question["question"]
+                terms.add(question["term"])
+                answer = ({"action": "skip"} if index < 19 else {"action": "save", "answer": "会"})
+                status, state = post("/answer", {"index": index, **answer})
+                assert status == 200
+            assert len(terms) == 20 and state["phase"] == "complete" and state["index"] == 20
+            assert post("/answer", {"index": 19, "action": "skip"})[0] == 409
+            provider.complete.assert_called_once()
         elif mode != "all":
             assert status == 502 and state["phase"] == "failed"
         else:

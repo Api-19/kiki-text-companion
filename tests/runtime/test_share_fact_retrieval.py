@@ -212,5 +212,5 @@ def test_wording_pool_prioritizes_scene_coverage(tmp_path):
     candidates, _ = analyse_library(_wording_library(tmp_path, exchanges), include_wording=True)
     assert {c.kind for c in candidates} == {"wording", "followup", "closure", "joke", "fact"}
     wording = [c for c in candidates if c.kind == "wording"]
-    assert len(wording) == 9
-    assert {c.scene for c in wording} == {scene for scene, *_ in _WORDING_EXAMPLES}
+    assert len(wording) == 11
+    assert {c.scene for c in wording[:9]} == {scene for scene, *_ in _WORDING_EXAMPLES}
