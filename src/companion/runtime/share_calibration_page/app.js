@@ -8,6 +8,13 @@ const work = byId("work");
 const fields = byId("fields");
 const form = byId("answer");
 const start = byId("generate");
+const paraphrase = byId("paraphrase");
+const batchStart = byId("batch-start");
+const batchReview = byId("batch-review");
+const batchWindows = byId("batch-windows");
+const batchChoices = byId("batch-choices");
+const previewPanel = byId("preview");
+const previewWindows = byId("preview-windows");
 const finish = byId("finish");
 const confirm = byId("confirm");
 const feedback = byId("feedback");
@@ -38,6 +45,8 @@ function renderStatus(title, description = "", canGenerate = false) {
   byId("status-title").textContent = title;
   byId("status-description").textContent = description;
   start.hidden = !canGenerate;
+  paraphrase.hidden = true;
+  batchStart.hidden = true;
 }
 
 function fieldset(label) {
@@ -84,12 +93,30 @@ function renderQuestion() {
   const contextual = question.kind === "contextual";
   byId("context-title").textContent = contextual ? "虚构情境示例" : "本机对照片段";
   byId("context").textContent = question.context;
+  const history = question.history || [];
+  byId("question-history-label").hidden = history.length === 0;
+  byId("question-history").hidden = history.length === 0;
+  byId("question-history").textContent = history.map(([role, line]) =>
+    `${role === "target" ? "模仿对象" : "对话另一方"}：${line}`).join("\n");
+  const source = byId("question-source");
+  source.hidden = !question.source_count;
+  source.textContent = question.source_count
+    ? `提问依据为 ${question.source_count} 个独立场景。选项是供你确认的可能接法。`
+    : "";
+  if (question.scenario && question.kind === "preference") {
+    source.textContent += `适用场景：${question.scenario}。`;
+  }
   byId("reply-label").hidden = contextual;
   byId("reply").hidden = contextual;
   byId("reply").textContent = question.reply;
+  const ordinary = question.ordinary || [];
+  byId("ordinary-label").hidden = ordinary.length === 0;
+  byId("ordinary").hidden = ordinary.length === 0;
+  byId("ordinary").textContent = ordinary.join("\n");
   const uncertainty = byId("uncertainty");
-  uncertainty.hidden = !state.uncertainty;
-  uncertainty.textContent = state.uncertainty ? `分析待确认：${state.uncertainty}` : "";
+  const pending = question.uncertainty || state.uncertainty;
+  uncertainty.hidden = !pending;
+  uncertainty.textContent = pending ? `分析待确认：${pending}` : "";
   byId("progress").textContent = `第 ${index + 1} / ${count} 题`;
   const title = byId("question-title");
   fields.replaceChildren();
@@ -126,9 +153,14 @@ function renderQuestion() {
     title.textContent = question.question;
     const group = fieldset(question.kind === "joke" ? "梗的含义" : "你的选择");
     question.options.forEach((option, index) => radio(group, "option", String(index), option));
+    const conditional = question.conditional ? radio(group, "option", "conditional", "看情况") : null;
     const freeChoice = radio(group, "option", "free", "自己填写");
-    const input = textField("自填回答", "", 160);
-    input.addEventListener("input", () => { freeChoice.checked = true; });
+    const input = textField(question.conditional ? "自填回答或说明适用条件" : "自填回答", "",
+      question.conditional ? 155 : 160);
+    input.addEventListener("input", () => {
+      if (!conditional?.checked) freeChoice.checked = true;
+    });
+    conditional?.addEventListener("change", () => input.focus());
     if (question.kind === "joke") {
       confirm.textContent = "下一步：使用边界";
     } else {
@@ -141,7 +173,7 @@ function renderQuestion() {
         preview.hidden = !answer?.trim();
         if (preview.hidden) {
           preview.textContent = "";
-        } else if (question.kind === "wording") {
+        } else if (question.kind === "wording" || question.kind === "expression") {
           const rejected = answer.trim() === "不采用";
           confirm.textContent = rejected ? "确认不采用" : "确认保存";
           preview.textContent = rejected ? "本题不会保存用词规则。" :
@@ -158,10 +190,107 @@ function renderQuestion() {
   title.focus();
 }
 
+
+function clearPreview() {
+  previewPanel.hidden = true;
+  previewWindows.replaceChildren();
+  byId("preview-target").textContent = "";
+  byId("preview-statistics").textContent = "";
+}
+
+function renderPreview(preview) {
+  statusPanel.hidden = true;
+  work.hidden = true;
+  previewPanel.hidden = false;
+  byId("preview-target").textContent =
+    `目标服务：${preview.service.base_url} · ${preview.service.model}`;
+  for (const window of preview.material.windows) {
+    const item = document.createElement("li");
+    const messages = document.createElement("pre");
+    messages.textContent = [
+      ...window.context.map(line => `对方：${line}`),
+      ...window.reply.map(line => `目标回复：${line}`),
+    ].join("\n");
+    item.append(messages);
+    previewWindows.append(item);
+  }
+  byId("preview-statistics").textContent = JSON.stringify({
+    candidates: preview.material.candidates, signals: preview.material.signals,
+  }, null, 2);
+}
+
+function clearBatch() {
+  batchReview.hidden = true;
+  batchWindows.replaceChildren();
+  batchChoices.replaceChildren();
+  for (const id of ["batch-target", "batch-progress", "batch-status"]) {
+    byId(id).textContent = "";
+  }
+}
+
+function renderBatch(batch) {
+  statusPanel.hidden = true;
+  work.hidden = true;
+  batchReview.hidden = false;
+  byId("batch-progress").textContent =
+    `已审 ${batch.reviewed} / ${batch.total}，未审 ${batch.unreviewed}（含失败 ${batch.failed}），跳过 ${batch.skipped}`;
+  const counts = batch.statuses;
+  const excluded = Object.values(batch.excluded).reduce((total, count) => total + count, 0);
+  byId("batch-status").textContent =
+    `普通 ${counts.ordinary || 0}，证据不足 ${counts.insufficient || 0}，有发现 ${counts.interesting || 0}。
+` +
+    `模型建议确认 ${batch.recommended} 段，当前候选题 ${batch.question_candidates} 道。活动库共 ${batch.active} 段，其中 ${excluded} 段未进入预览队列。`;
+  const preview = batch.preview;
+  byId("batch-preview").hidden = !preview;
+  byId("batch-ranking").hidden = batch.choices.length === 0;
+  byId("batch-finish").hidden = batch.choices.length > 0;
+  if (preview) {
+    byId("batch-target").textContent =
+      `目标服务：${preview.service.base_url} · ${preview.service.model}`;
+    for (const window of preview.material.windows) {
+      const item = document.createElement("li");
+      const messages = document.createElement("pre");
+      messages.textContent = [
+        ...window.history.map(([role, line]) =>
+          `前文 · ${role === "target" ? "模仿对象" : "对话另一方"}：${line}`),
+        ...window.context.map(line => `触发 · 对话另一方：${line}`),
+        ...window.reply.map(line => `回复 · 模仿对象：${line}`),
+      ].join("\n");
+      const drop = document.createElement("button");
+      drop.type = "button";
+      drop.className = "quiet";
+      drop.textContent = "移除这段";
+      drop.addEventListener("click", () => perform(async () => {
+        render(await request("/batch/drop", {token: preview.token, id: window.id}));
+      }));
+      item.append(messages, drop);
+      batchWindows.append(item);
+    }
+  }
+  byId("batch-finish").textContent = preview ? "停止审查并查看题目" : "查看题目";
+  for (const choice of batch.choices) {
+    const label = document.createElement("label");
+    label.className = "choice";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = choice.id;
+    const caption = document.createElement("span");
+    caption.textContent = [choice.condition, choice.question].filter(Boolean).join(" · ");
+    label.append(input, caption);
+    batchChoices.append(label);
+  }
+}
+
 function render(data) {
+  clearPreview();
+  clearBatch();
   state = data;
   feedback.textContent = data.message || "";
-  if (data.phase === "active") {
+  if (data.phase === "preview") {
+    renderPreview(data.preview);
+  } else if (data.phase === "batch") {
+    renderBatch(data.batch);
+  } else if (data.phase === "active") {
     renderQuestion();
   } else if (data.phase === "ready") {
     renderStatus(
@@ -173,15 +302,22 @@ function render(data) {
       true,
     );
   } else if (data.phase === "complete") {
-    renderStatus("本轮校准完成", "可以结束网页并返回聊天。");
+    const summary = data.batch_summary;
+    renderStatus("本轮校准完成", summary
+      ? `已审 ${summary.reviewed} / ${summary.total}，未审 ${summary.unreviewed}，跳过 ${summary.skipped}，共 ${summary.questions} 题。`
+      : "可以结束网页并返回聊天。");
   } else if (data.phase === "empty") {
-    renderStatus("没有找到适合校准的片段", "可以结束网页并返回聊天。");
+    renderStatus("没有匿名校准候选",
+      data.batch_available ? "可分批审查聊天、预览改写材料，或返回聊天。"
+        : "可以结束网页并返回聊天。");
   } else if (data.phase === "closed") {
     renderStatus("已返回终端聊天", "可以关闭这个页面。");
     finish.hidden = true;
   } else {
     renderStatus("本轮校准不可用", "请返回聊天后再试。");
   }
+  paraphrase.hidden = !data.paraphrase_available;
+  batchStart.hidden = !data.batch_available;
 }
 
 async function perform(operation) {
@@ -205,9 +341,50 @@ start.addEventListener("click", () => perform(async () => {
   render(await request("/generate"));
 }));
 
+batchStart.addEventListener("click", () => perform(async () => {
+  render(await request("/batch/start"));
+}));
+
+for (const action of ["confirm", "skip"]) {
+  byId(`batch-${action}`).addEventListener("click", () => perform(async () => {
+    render(await request(`/batch/${action}`, {token: state.batch.preview.token}));
+  }));
+}
+byId("batch-finish").addEventListener("click", () => perform(async () => {
+  render(await request("/batch/finish"));
+}));
+byId("batch-rank").addEventListener("click", () => perform(async () => {
+  render(await request("/batch/finish", {rank: true}));
+}));
+byId("batch-manual").addEventListener("click", () => perform(async () => {
+  const ids = Array.from(batchChoices.querySelectorAll("input:checked"), input => input.value);
+  if (ids.length > 20) {
+    feedback.textContent = "最多选择 20 道题。";
+    return;
+  }
+  render(await request("/batch/finish", {ids}));
+}));
+
+paraphrase.addEventListener("click", () => perform(async () => {
+  render(await request("/paraphrase/preview"));
+}));
+
+byId("paraphrase-confirm").addEventListener("click", () => perform(async () => {
+  const previewToken = state.preview.token;
+  render(await request("/paraphrase/confirm", {token: previewToken}));
+}));
+
+byId("paraphrase-cancel").addEventListener("click", () => perform(async () => {
+  render(await request("/paraphrase/cancel"));
+}));
+
 function selectedAnswer(question, values) {
   const option = values.get("option");
   if (option === null) return "";
+  if (option === "conditional") {
+    const reason = values.get("free-answer")?.trim();
+    return reason ? `看情况：${reason}` : "";
+  }
   return option === "free" ? values.get("free-answer") : question.options[Number(option)];
 }
 
@@ -283,12 +460,17 @@ finish.addEventListener("click", () => perform(async () => {
 }));
 
 function clearPrivateView() {
+  clearPreview();
+  clearBatch();
   state = undefined;
   jokeMeaning = null;
   fields.replaceChildren();
   byId("context").textContent = "";
   byId("reply").textContent = "";
+  byId("ordinary").textContent = "";
   byId("question-title").textContent = "";
+  byId("question-history").textContent = "";
+  byId("question-source").textContent = "";
   byId("uncertainty").textContent = "";
 }
 

@@ -245,7 +245,7 @@ def main(
                 max_output_tokens=min(config.budget.max_output_tokens, 640),
             )
 
-        def calibrate(*, web: bool, auto_generate: bool = False) -> None:
+        def calibrate(*, web: bool, auto_open: bool = False) -> None:
             ledger = MonthlyUsageLedger(settings.runtime_data_dir / "dialogue", config.budget)
             if web:
                 from companion.runtime.share_calibration_web import run_web_calibration
@@ -254,7 +254,8 @@ def main(
                     library=sources.library_source, calibration=calibration,
                     provider_factory=build_calibration_provider, ledger=ledger,
                     facts=session_facts, user_id=user_id,
-                    auto_generate=auto_generate,
+                    auto_open=auto_open, service=config.provider,
+                    veiled_path=sources.veiled_terms_source,
                 )
             else:
                 calibration.run(
@@ -305,7 +306,8 @@ def main(
                 return start_web_calibration(
                     library=sources.library_source, calibration=calibration,
                     provider_factory=build_calibration_provider, ledger=ledger,
-                    facts=session_facts, user_id=user_id,
+                    facts=session_facts, user_id=user_id, service=config.provider,
+                    veiled_path=sources.veiled_terms_source,
                 )
 
             calibration_factory = (
@@ -349,7 +351,7 @@ def main(
         try:
             if _first_run:
                 if calibration is not None and session_facts is not None:
-                    calibrate(web=True, auto_generate=True)
+                    calibrate(web=True, auto_open=True)
                 else:
                     print("首次校准暂不可用，可以继续聊天。")
             print(

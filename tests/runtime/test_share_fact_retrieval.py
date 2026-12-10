@@ -2,7 +2,7 @@
 
 # ruff: noqa: RUF001
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -168,7 +168,8 @@ def _wording_library(tmp_path, exchanges):
     write_snippets(library, [
         PairedSnippet(
             snippet_id=f"synthetic-{index}", conversation_id="synthetic",
-            source_fingerprint="a" * 64, started_at=datetime(2026, 1, 1, tzinfo=UTC),
+            source_fingerprint="a" * 64,
+            started_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=index),
             partner_turns=[context], owner_reply=[reply],
         )
         for index, (context, reply) in enumerate(exchanges)
@@ -214,3 +215,43 @@ def test_wording_pool_prioritizes_scene_coverage(tmp_path):
     wording = [c for c in candidates if c.kind == "wording"]
     assert len(wording) == 11
     assert {c.scene for c in wording[:9]} == {scene for scene, *_ in _WORDING_EXAMPLES}
+
+
+def test_paraphrase_preview_filters_active_and_private_material(tmp_path):
+    import json
+
+    from companion.dialogue.models import ProviderConfig
+    from companion.privacy.paired_snippets import read_snippets, write_snippets
+    from companion.runtime.share_paraphrase_calibration import prepare_preview, preview_is_current
+
+    sample = _wording_library(tmp_path, [
+        ("甲合成路线", "我先试一回"),
+        ("乙合成路线", "等一会"),
+        ("先处理合成事项", "要等一会"),
+        ("我现在把东西放好了", "先等反应"),
+        ("文中有合成私词", "另外一个办法"),
+        ("[图片]然后再说", "无图不好说"),
+    ])
+    entries = read_snippets(sample)
+    entries[1] = entries[1].model_copy(update={"started_at": entries[0].started_at})
+    entries[2] = entries[2].model_copy(update={"privacy_flags": ["synthetic"]})
+    write_snippets(sample, entries)
+    sample.with_name("deleted_ids.json").write_text(
+        json.dumps({"snippet_ids": [entries[3].snippet_id], "ranges": []}), encoding="utf-8",
+    )
+    veiled = tmp_path / "synthetic-lexicon.json"
+    veiled.write_text(json.dumps({
+        "version": 1, "high": {}, "suspect": {"synthetic": ["合成私词"]},
+    }), encoding="utf-8")
+    service = ProviderConfig(
+        base_url="https://example.invalid/v1", model="test-model", timeout_seconds=10,
+    )
+    preview = prepare_preview(sample, service, veiled)
+    assert preview is not None
+    (window,) = preview.view()["material"]["windows"]
+    assert window["reply"] in (["我先试一回"], ["等一会"])
+    assert preview_is_current(preview, sample, veiled)
+    veiled.write_text(json.dumps({
+        "version": 1, "high": {"synthetic": ["合成路线"]}, "suspect": {},
+    }), encoding="utf-8")
+    assert not preview_is_current(preview, sample, veiled)

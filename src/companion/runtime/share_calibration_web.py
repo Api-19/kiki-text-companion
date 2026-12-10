@@ -17,19 +17,33 @@ from companion.dialogue.provider import ProviderError
 from companion.dialogue.usage import UsageLedgerError
 from companion.memory.errors import MemoryAuthorizationError, MemoryServiceError
 from companion.privacy.paired_snippets import ActiveSnippetReadError
+from companion.runtime.share_batched_calibration import (
+    BatchRebuildRequired,
+    BatchReview,
+    local_representative_questions,
+    rank_questions,
+)
 from companion.runtime.share_calibration import (
     MAX_DYNAMIC_QUESTIONS,
     analyse_library,
     generate_dynamic_questions,
+    local_contextual_question,
     prepare_style_answer,
     question_failure_message,
 )
-from companion.runtime.share_contextual_calibration import CONTEXTUAL_QUESTIONS
 from companion.runtime.share_facts import NOTE_CONSENT_TEXT, apply_fact_choice, prepare_note
+from companion.runtime.share_habit_calibration import HABIT_SCENES
+from companion.runtime.share_paraphrase_calibration import (
+    ParaphrasePreview,
+    discover_paraphrases,
+    prepare_preview,
+    preview_is_current,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from companion.dialogue.models import ProviderConfig
     from companion.dialogue.provider import DialogueProvider
     from companion.dialogue.usage import MonthlyUsageLedger
     from companion.runtime.share_calibration import Candidate, Question, ShareCalibration
@@ -58,10 +72,30 @@ class AnswerRequest(BaseModel):
     authorize: bool = False
 
 
+class PreviewConfirmation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    token: str = Field(min_length=1, max_length=40)
+
+
+class BatchDrop(PreviewConfirmation):
+    id: str = Field(min_length=1, max_length=24)
+
+
+class BatchFinish(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    rank: bool = False
+    ids: list[str] | None = Field(default=None, max_length=MAX_DYNAMIC_QUESTIONS)
+
+
 class CalibrationPage:
     def __init__(
         self,
         *,
+        library: Path,
+        service: ProviderConfig | None,
+        veiled_path: Path | None,
         candidates: list[Candidate],
         signals: dict,
         phase: str,
@@ -71,6 +105,13 @@ class CalibrationPage:
         facts: ShareFacts,
         user_id: str,
     ) -> None:
+        self.library = library
+        self.service = service
+        self.veiled_path = veiled_path
+        self.preview: ParaphrasePreview | None = None
+        self.batch: BatchReview | None = None
+        self.batch_summary: dict | None = None
+        self.ranking_attempted = False
         self.candidates = candidates
         self.signals = signals
         self.phase = phase
@@ -89,6 +130,15 @@ class CalibrationPage:
         state = {"phase": self.phase, "count": len(self.candidates), "index": self.index}
         if self.phase == "ready":
             state["dynamic"] = True
+        if self.phase in {"ready", "empty"} and self.service is not None:
+            state["paraphrase_available"] = True
+            state["batch_available"] = True
+        if self.batch is not None and self.phase == "batch":
+            state["batch"] = self.batch.view()
+        if self.batch_summary is not None:
+            state["batch_summary"] = self.batch_summary
+        if self.preview is not None and self.phase == "preview":
+            state["preview"] = self.preview.view()
         if self.uncertainty is not None:
             state["uncertainty"] = self.uncertainty
         if self.phase == "active":
@@ -100,10 +150,22 @@ class CalibrationPage:
                 "reply": candidate.reply,
                 "term": candidate.term,
             }
+            if candidate.history is not None:
+                state["question"].update(
+                    history=candidate.history, source_count=candidate.evidence,
+                    scenario=candidate.condition,
+                )
+            if candidate.ordinary is not None:
+                state["question"]["ordinary"] = candidate.ordinary
+                state["question"]["uncertainty"] = candidate.uncertainty
             if candidate.contextual_scene is not None:
                 question = state["question"]
                 question["scene"] = candidate.contextual_scene
-                question["scenario"] = CONTEXTUAL_QUESTIONS[candidate.contextual_scene].condition
+                question["scenario"] = local_contextual_question(
+                    candidate.contextual_scene, candidate.term,
+                ).condition
+                if candidate.contextual_scene in HABIT_SCENES:
+                    question["conditional"] = True
         return state
 
     def generate(self) -> tuple[int, dict]:
@@ -116,6 +178,164 @@ class CalibrationPage:
             )
         except (ProviderError, UsageLedgerError, ValueError) as error:
             return 502, {"message": question_failure_message(error), **self.state()}
+        return self._question_state()
+
+    def preview_paraphrase(self) -> tuple[int, dict]:
+        if self.phase not in {"ready", "empty"} or self.service is None:
+            return 409, {"message": "本轮不能预览改写。"}
+        try:
+            preview = prepare_preview(
+                self.library, self.service, self.veiled_path,
+            )
+        except (ActiveSnippetReadError, OSError, ValueError):
+            return 409, {"message": "无法安全预览当前本机片段。", **self.state()}
+        if preview is None:
+            return 409, {"message": "没有可用的改写片段。", **self.state()}
+        self.preview = preview
+        self.phase = "preview"
+        return 200, self.state()
+
+    def cancel_paraphrase(self) -> tuple[int, dict]:
+        if self.phase != "preview":
+            return 409, {"message": "本轮没有待确认的改写预览。"}
+        self.preview = None
+        self.phase = "ready" if self.candidates else "empty"
+        return 200, self.state()
+
+    def confirm_paraphrase(self, data: PreviewConfirmation) -> tuple[int, dict]:
+        preview = self.preview
+        if self.phase != "preview" or preview is None or data.token != preview.token:
+            return 409, {"message": "改写预览已失效，请重新预览。"}
+        self.cancel_paraphrase()
+        try:
+            current = preview_is_current(preview, self.library, self.veiled_path)
+        except (ActiveSnippetReadError, OSError, ValueError):
+            current = False
+        if not current:
+            return 409, {"message": "片段或隐私规则已变化，请重新预览。", **self.state()}
+        self.phase = "failed"
+        try:
+            self.candidates, self.questions = discover_paraphrases(
+                preview, self.provider_factory(), self.ledger,
+            )
+        except (ProviderError, UsageLedgerError, ValueError) as error:
+            return 502, {"message": question_failure_message(error), **self.state()}
+        return self._question_state()
+
+    def start_batch(self) -> tuple[int, dict]:
+        if self.phase not in {"ready", "empty"} or self.service is None:
+            return 409, {"message": "本轮不能开始分批审查。"}
+        try:
+            self.batch = BatchReview(self.library, self.service, self.veiled_path)
+        except BatchRebuildRequired:
+            return 409, {"message": "请按当前删除记录重建片段库后再审查。", **self.state()}
+        except (ActiveSnippetReadError, OSError, ValueError):
+            return 409, {"message": "无法安全读取活动片段。", **self.state()}
+        self.phase = "batch"
+        return 200, self.state()
+
+    def _changed_batch(self) -> tuple[int, dict] | None:
+        if self.batch is None:
+            return None
+        try:
+            if self.batch.current():
+                return None
+        except (ActiveSnippetReadError, OSError, ValueError):
+            pass
+        self.batch = self.batch_summary = None
+        self.pending_fact = None
+        self.questions = []
+        self.index = 0
+        self.candidates, self.signals = [], {}
+        self.phase = "empty"
+        return 409, {"message": "片段或隐私规则已改变，旧预览及结果已清除。", **self.state()}
+
+    def batch_step(
+        self, action: Literal["drop", "skip", "confirm"], data: PreviewConfirmation,
+    ) -> tuple[int, dict]:
+        batch = self.batch
+        if self.phase != "batch" or batch is None or data.token != batch.token or not batch.preview:
+            return 409, {"message": "此批预览已失效。", **self.state()}
+        if changed := self._changed_batch():
+            return changed
+        try:
+            if action == "drop" and isinstance(data, BatchDrop):
+                batch.drop(data.id)
+            elif action == "skip":
+                batch.skip()
+            else:
+                batch.confirm(self.provider_factory(), self.ledger)
+        except (ProviderError, UsageLedgerError, ValueError) as error:
+            if changed := self._changed_batch():
+                return changed
+            return 502, {"message": question_failure_message(error), **self.state()}
+        if changed := self._changed_batch():
+            return changed
+        return 200, self.state()
+
+    def finish_batch(self, data: BatchFinish) -> tuple[int, dict]:
+        batch = self.batch
+        if self.phase != "batch" or batch is None:
+            return 409, {"message": "没有正在审查的批次。", **self.state()}
+        if changed := self._changed_batch():
+            return changed
+        pool = batch.choices if batch.choices is not None else batch.pool()
+        selection_message = ""
+        if data.rank and data.ids is not None:
+            return 400, {"message": "请选择一种筛题方式。", **self.state()}
+        if data.ids is not None:
+            by_id = {f"q{i}": pair for i, pair in enumerate(pool, 1)}
+            if len(set(data.ids)) != len(data.ids) or any(i not in by_id for i in data.ids):
+                return 400, {"message": "选题编号已失效。", **self.state()}
+            selected = [by_id[i] for i in data.ids]
+        elif len(pool) > MAX_DYNAMIC_QUESTIONS and not data.rank:
+            # Freeze the selection and revoke any outstanding preview token.
+            batch.choices = pool
+            batch.preview.clear()
+            batch.waiting.clear()
+            batch.token = ""
+            return 200, self.state()
+        elif data.rank and len(pool) > MAX_DYNAMIC_QUESTIONS:
+            if batch.choices is None:
+                return 409, {"message": "请先查看待筛候选。", **self.state()}
+            if self.ranking_attempted:
+                return 409, {"message": "本轮已尝试匿名筛题，可以手动选择。", **self.state()}
+            self.ranking_attempted = True
+            try:
+                selected = rank_questions(
+                    pool, batch.signals, self.provider_factory(), self.ledger,
+                )
+            except (ProviderError, UsageLedgerError, ValueError) as error:
+                if changed := self._changed_batch():
+                    return changed
+                return 502, {"message": question_failure_message(error), **self.state()}
+            if not selected:
+                selected = local_representative_questions(pool, batch.signals)
+                selection_message = (
+                    f"匿名筛选未选出题目，已在本机按场景保留 {len(selected)} 道代表题。"
+                )
+        else:
+            selected = pool
+        if changed := self._changed_batch():
+            return changed
+        summary = batch.view()
+        self.batch_summary = {
+            key: summary[key] for key in (
+                "active", "total", "history_windows", "excluded", "reviewed", "unreviewed",
+                "skipped", "failed", "statuses", "recommended", "proposals", "question_candidates",
+            )
+        }
+        self.batch_summary["questions"] = len(selected)
+        batch.preview.clear()
+        batch.waiting.clear()
+        self.candidates = [candidate for candidate, _ in selected]
+        self.questions = [question for _, question in selected]
+        status, state = self._question_state()
+        if selection_message:
+            state["message"] = selection_message
+        return status, state
+
+    def _question_state(self) -> tuple[int, dict]:
         if not self.questions:
             self.phase = "complete"
             return 200, {"message": "本轮没有选出需要确认的问题。", **self.state()}
@@ -125,6 +345,8 @@ class CalibrationPage:
     def answer(self, data: AnswerRequest) -> tuple[int, dict]:
         if self.phase != "active" or data.index != self.index:
             return 409, {"message": "此题已经处理，请查看当前题目。"}
+        if changed := self._changed_batch():
+            return changed
         if data.action == "decline":
             self.pending_fact = None
             return 200, {"message": "未授权，可选择仅本次或跳过。"}
@@ -154,7 +376,7 @@ class CalibrationPage:
         if candidate.kind != "fact":
             if data.scope is not None or data.authorize:
                 raise ValueError("memory scope on style answer")
-            if candidate.kind == "wording":
+            if candidate.kind in {"wording", "expression", "preference"}:
                 answer = data.answer.strip()
                 if answer == "不采用":
                     return "已标记不采用，没有保存。"
@@ -279,14 +501,32 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(int(lengths[0])))
             if self.path == "/answer":
                 status, body = page.answer(AnswerRequest.model_validate(data))
+            elif self.path == "/paraphrase/confirm":
+                status, body = page.confirm_paraphrase(PreviewConfirmation.model_validate(data))
+            elif self.path == "/batch/drop":
+                status, body = page.batch_step("drop", BatchDrop.model_validate(data))
+            elif self.path == "/batch/confirm":
+                status, body = page.batch_step("confirm", PreviewConfirmation.model_validate(data))
+            elif self.path == "/batch/skip":
+                status, body = page.batch_step("skip", PreviewConfirmation.model_validate(data))
+            elif self.path == "/batch/finish":
+                status, body = page.finish_batch(BatchFinish.model_validate(data))
             elif data != {}:
                 self.send_error(400)
                 return
             elif self.path == "/state":
-                status, body = 200, page.state()
+                status, body = page._changed_batch() or (200, page.state())
+            elif self.path == "/batch/start":
+                status, body = page.start_batch()
             elif self.path == "/generate":
                 status, body = page.generate()
+            elif self.path == "/paraphrase/preview":
+                status, body = page.preview_paraphrase()
+            elif self.path == "/paraphrase/cancel":
+                status, body = page.cancel_paraphrase()
             elif self.path == "/finish":
+                page.preview = None
+                page.batch = None
                 page.closed = True
                 status, body = 200, {"phase": "closed", "message": "已返回终端聊天。"}
             else:
@@ -334,6 +574,8 @@ def start_web_calibration(
     ledger: MonthlyUsageLedger,
     facts: ShareFacts,
     user_id: str,
+    service: ProviderConfig | None = None,
+    veiled_path: Path | None = None,
 ) -> CalibrationWeb:
     try:
         candidates, signals = analyse_library(library, include_wording=True)
@@ -342,6 +584,7 @@ def start_web_calibration(
         candidates, signals = [], {}
         phase = "failed"
     page = CalibrationPage(
+        library=library, service=service, veiled_path=veiled_path,
         candidates=candidates, signals=signals, phase=phase, calibration=calibration,
         provider_factory=provider_factory, ledger=ledger, facts=facts,
         user_id=user_id,
@@ -357,35 +600,22 @@ def run_web_calibration(
     ledger: MonthlyUsageLedger,
     facts: ShareFacts,
     user_id: str,
-    auto_generate: bool = False,
+    auto_open: bool = False,
+    service: ProviderConfig | None = None,
+    veiled_path: Path | None = None,
 ) -> None:
     try:
         session = start_web_calibration(
             library=library, calibration=calibration, provider_factory=provider_factory,
-            ledger=ledger, facts=facts, user_id=user_id,
+            ledger=ledger, facts=facts, user_id=user_id, service=service, veiled_path=veiled_path,
         )
     except OSError:
         print("本机校准网页暂时无法打开。")
         return
-    page = session.page
     try:
-        if auto_generate:
-            if page.phase == "ready":
-                print("正在用已配置的模型分析匿名统计并出题。", flush=True)
-                _, result = session.generate()
-                if page.phase != "active":
-                    print(result["message"])
-                    if page.phase == "complete":
-                        return
-            if page.phase != "active":
-                if page.phase == "empty":
-                    print("没有找到适合校准的片段，可以继续聊天。")
-                else:
-                    print("分析或出题暂未完成，可以继续聊天，稍后重新校准。")
-                return
         print("请在本机浏览器打开下面的地址。结束校准可返回聊天，也可在终端按 Ctrl+C。")
         print(session.url, flush=True)
-        if auto_generate:
+        if auto_open:
             import webbrowser
 
             with suppress(OSError, webbrowser.Error):

@@ -1362,6 +1362,7 @@ def test_web_fact_confirmation_uses_local_memory(text_chat_project, monkeypatch,
     [{"id": "c1", "question": "合成旧题错选项", "options": ["重复", "重复"]}],
 ])
 def test_share_dynamic_wording_web(text_chat_project, monkeypatch, selection):
+    from datetime import timedelta
     from http.client import HTTPConnection
     from urllib.parse import urlsplit
 
@@ -1379,7 +1380,8 @@ def test_share_dynamic_wording_web(text_chat_project, monkeypatch, selection):
     pairs = [
         PairedSnippet(
             snippet_id=f"synthetic-source-{index}", conversation_id="synthetic-chat-id",
-            started_at=datetime(2026, 1, 1, tzinfo=UTC), source_fingerprint="e" * 64,
+            started_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=index),
+            source_fingerprint="e" * 64,
             partner_turns=[context], owner_reply=[reply], privacy_flags=flags,
         )
         for index, (context, reply, flags) in enumerate([
@@ -1624,6 +1626,8 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
     from threading import Thread
     from urllib.parse import urlsplit
 
+    from companion.runtime.share_calibration import analyse_library
+
     root, provider = text_chat_project
     path = root / "synthetic-private/style/snippets/library.jsonl"
     exchanges = [exchange for samples in _CONTEXTUAL_EXCHANGES.values() for exchange in samples]
@@ -1638,7 +1642,20 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
         ]
     elif legacy:
         exchanges = [("合成日程已经定下", "行"), ("合成新话题还有进展", "然后发生了什么？")]
-    write_snippets(path, _contextual_pairs(exchanges if mode != "empty" else []))
+    pairs = _contextual_pairs(exchanges if mode != "empty" else [])
+    if not (large or legacy):
+        pairs = [
+            pair.model_copy(update={
+                "partner_turns": ["我刚想起一件事", pair.partner_turns[0]],
+                "owner_reply": ["诶", pair.owner_reply[0]],
+            })
+            for pair in pairs
+        ]
+    write_snippets(path, pairs)
+    last_wording = (
+        [c.term for c in analyse_library(path, include_wording=True)[0] if c.kind == "wording"][-1]
+        if large else None
+    )
     urls, outcomes = Queue(), Queue()
     def capture(*args, **kwargs):
         for arg in args:
@@ -1656,14 +1673,12 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
         assert all(raw not in messages[1].content for pair in exchanges for raw in pair)
         if large:
             ordered = [{"id": item["id"]} for item in items if item["kind"] == "wording"]
-            assert len(ordered) == 20
+            assert len(ordered) == 21
+            assert int(ordered[-1]["id"][1:]) > 20
             assert len({item["scene"] for item in items if item["kind"] == "wording"}) == 9
-            if mode == "twenty_one":
-                closure = next(item for item in items if item["kind"] == "closure")
-                ordered.append({
-                    "id": closure["id"], "question": "何时收尾？", "options": ["回", "停"],
-                })
-            return _blind_result(json.dumps({"questions": ordered}))
+            return _blind_result(json.dumps({
+                "questions": ordered if mode == "twenty_one" else ordered[1:],
+            }))
         if legacy:
             assert [item["kind"] for item in items] == ["followup", "closure"]
             subset = [{"id": items[1]["id"], "question": "何时收尾？", "options": ["回", "停"]}]
@@ -1735,6 +1750,7 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
                 status, state = post("/answer", {"index": index, **answer})
                 assert status == 200
             assert len(terms) == 20 and state["phase"] == "complete" and state["index"] == 20
+            assert question["term"] == last_wording
             assert post("/answer", {"index": 19, "action": "skip"})[0] == 409
             provider.complete.assert_called_once()
         elif mode != "all":
@@ -1777,3 +1793,810 @@ def test_contextual_calibration_through_chat(text_chat_project, monkeypatch, mod
         assert provider.complete.call_count == 2
         prompt = provider.complete.call_args.args[0][0].content
         assert "仅在" in prompt and "合成自填，先表示理解再说办法" in prompt
+
+
+
+def test_multiturn_evidence_stays_with_current_action(tmp_path):
+    from companion.runtime.share_calibration import analyse_library
+
+    samples = _contextual_pairs(_CONTEXTUAL_EXCHANGES["small_setback"])
+    path = tmp_path / "library.jsonl"
+    anchored = [
+        item.model_copy(update={
+            "partner_turns": [item.partner_turns[0], "这下真麻烦了"],
+            "owner_reply": ["诶", item.owner_reply[0], "我们晚点聊"],
+        })
+        for item in samples
+    ]
+    write_snippets(path, anchored)
+    candidates, _ = analyse_library(path, include_wording=True)
+    assert [c.contextual_scene for c in candidates if c.kind == "contextual"] == ["small_setback"]
+
+    shifted = [
+        item.model_copy(update={"partner_turns": [item.partner_turns[0], "换个话题，明天去看展"]})
+        for item in samples
+    ]
+    write_snippets(path, shifted)
+    assert not any(c.kind == "contextual" for c in analyse_library(path, include_wording=True)[0])
+
+
+def test_old_style_web_questions_require_actions_and_distinct_scenes(tmp_path):
+    from companion.runtime.share_calibration import analyse_library
+
+    path = tmp_path / "library.jsonl"
+    noise = [("合成河边有一棵树", "好"), ("合成纸是白色的", "什么？")]
+    write_snippets(path, _contextual_pairs(noise))
+    assert analyse_library(path, include_wording=True)[0] == []
+    assert len(analyse_library(path)[0]) == 2
+
+    sources = _contextual_pairs([
+        *noise,
+        ("合成提议又变了", "怎么改的？"),
+        ("新的合成项目有进展", "后来怎么样？"),
+        ("我准备先睡了", "晚安"),
+        ("合成行程就这样定吧", "行"),
+    ])
+    write_snippets(path, sources)
+    candidates, _ = analyse_library(path, include_wording=True)
+    assert [c.kind for c in candidates].count("followup") == 2
+    assert [c.kind for c in candidates].count("closure") == 2
+
+
+def test_multiturn_wording_uses_referential_context_and_distinct_events(tmp_path):
+    from companion.runtime.share_calibration import analyse_library
+
+    path = tmp_path / "library.jsonl"
+    pairs = _contextual_pairs([
+        ("我帮你拿到了", "多谢喽，刚好用得上"),
+        ("替你处理好了", "多谢喽，这样就行"),
+    ])
+    paired = [
+        p.model_copy(update={"partner_turns": [p.partner_turns[0], "那个已经弄好了"]})
+        for p in pairs
+    ]
+    write_snippets(path, paired)
+    candidates, _ = analyse_library(path, include_wording=True)
+    assert [(c.scene, c.term) for c in candidates if c.kind == "wording"] == [("thanks", "多谢喽")]
+    copies = [paired[0], paired[1].model_copy(update={"started_at": paired[0].started_at})]
+    write_snippets(path, copies)
+    assert not any(c.kind == "wording" for c in analyse_library(path, include_wording=True)[0])
+
+
+def test_web_followup_can_reference_a_concrete_detail_without_topic_keywords(tmp_path):
+    from companion.runtime.share_calibration import analyse_library
+
+    path = tmp_path / "library.jsonl"
+    write_snippets(path, _contextual_pairs([
+        ("桌面纸偶装置昨天恢复了", "桌面纸偶装置怎么恢复的？"),
+        ("我们今天下午都待在外面", "我们今天怎么了？"),
+    ]))
+    candidates, _ = analyse_library(path, include_wording=True)
+    assert [(c.kind, c.question_scene, c.evidence) for c in candidates] == [
+        ("followup", "clarify_shared_detail", 1),
+    ]
+
+
+@pytest.mark.parametrize("mode", [
+    "confirm", "mixed", "zero", "invented", "wrong_id", "ordinary", "changed", "too_many",
+    "one_source", "duplicate", "same_rewrites", "added_fact", "placeholder",
+])
+def test_opt_in_paraphrase_discovery_through_chat(text_chat_project, monkeypatch, mode):
+    from http.client import HTTPConnection
+    from queue import Queue
+    from threading import Thread
+    from urllib.parse import urlsplit
+
+    from companion.dialogue.usage import MonthlyUsageLedger
+
+    root, provider = text_chat_project
+    lib = root / "synthetic-private/style/snippets/library.jsonl"
+    material = _contextual_pairs([
+        ("我把漏气的球放门口了，留个标记", "气球部长要退班了"),
+        ("架子还得再晾一会", "先给耐心充个电"),
+        ("颜色还没有干呢，先别碰", "先给耐心充个电"),
+        ("那张纸放桌边，邮箱是 review@example.invalid", "行的"),
+        ("想想还缺哪样，纸盒会走路", "我再想一下"),
+    ] + ([("合成时间就这样定吧", "行")] if mode == "mixed" else []))
+    write_snippets(lib, material)
+    settings = load_settings(root)
+    config, _ = dialogue_config.load_dialogue_config(settings)
+    ledger = MonthlyUsageLedger(settings.runtime_data_dir / "dialogue", config.budget)
+    urls, results = Queue(), Queue()
+    monkeypatch.setattr("sys.stdin", io.StringIO("/calibrate-web\n/exit\n"))
+
+    def announce(*args, **kwargs):
+        for value in args:
+            if isinstance(value, str) and value.startswith("http://127.0.0.1:"):
+                urls.put(value)
+
+    monkeypatch.setattr("builtins.print", announce)
+    argv = ["--project-root", str(root)]
+    worker = Thread(target=lambda: results.put(text_chat.main(argv)), daemon=True)
+    worker.start()
+    url = urlsplit(urls.get(timeout=5))
+    client = HTTPConnection(url.hostname, url.port, timeout=5)
+
+    def connect(address, timeout, source_address=None):
+        assert address == ("127.0.0.1", url.port)
+        with socket.socket() as sock:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock.dup()
+
+    client._create_connection = connect
+
+    def post(path, data=None):
+        client.request("POST", path, json.dumps(data or {}), {
+            "Origin": f"{url.scheme}://{url.netloc}", "X-Calibration-Token": url.fragment,
+            "Content-Type": "application/json",
+        })
+        response = client.getresponse()
+        return response.status, json.loads(response.read())
+
+    try:
+        status, state = post("/state")
+        initial = "ready" if mode == "mixed" else "empty"
+        assert status == 200 and state["phase"] == initial and state["paraphrase_available"]
+        if mode != "mixed":
+            assert post("/generate")[0] == 409
+        status, state = post("/paraphrase/preview")
+        assert status == 200 and state["phase"] == "preview"
+        pending = state["preview"]
+        assert pending["service"]["base_url"] == "https://synthetic.example/v1"
+        assert pending["service"]["model"] == "synthetic-model"
+        assert "review@example.invalid" not in json.dumps(pending)
+        provider.complete.assert_not_called()
+        assert post("/paraphrase/cancel")[1]["phase"] == initial
+        assert ledger.snapshot(datetime.now(UTC)).settled_cny == 0
+        assert post("/paraphrase/confirm", {"token": pending["token"]})[0] == 409
+        assert post("/paraphrase/preview")[0] == 200
+        pending = post("/state")[1]["preview"]
+        provider.complete.assert_not_called()
+        windows = pending["material"]["windows"]
+        assert len(windows) == (6 if mode == "mixed" else 5)
+        assert "[EMAIL]" in json.dumps(windows)
+        assert all(set(window) == {"id", "context", "reply"} for window in windows)
+        targets = {line: window["id"] for window in windows for line in window["reply"]}
+        joke = {
+            "id": targets["气球部长要退班了"], "kind": "joke", "term": "气球部长",
+            "ordinary": ["这个球没气了，没法再用", "这球漏气了，用不了了"],
+            "meaning": "把不能继续用的球戏称为要退班",
+        }
+        wording = {
+            "id": targets["先给耐心充个电"], "kind": "wording", "term": "给耐心充个电",
+            "ordinary": ["先耐心等一会儿", "咱们再等会儿吧"],
+            "meaning": "用轻松的说法表示先等会儿",
+        }
+        cases = {
+            "confirm": [joke, wording], "zero": [],
+            "mixed": [joke, {
+                "id": "c1", "question": "要怎么收尾？", "options": ["停在这里", "回一句"],
+            }],
+            "invented": [{**joke, "term": "纸盒会走路"}],
+            "wrong_id": [{**joke, "id": "p999"}],
+            "ordinary": [{**joke, "id": targets["行的"], "term": "行的"}],
+            "too_many": [joke] * 21,
+            "one_source": [{**joke, "kind": "wording"}],
+            "duplicate": [joke, joke],
+            "same_rewrites": [{**joke, "ordinary": ["这球漏气了", "这球漏气了。"]}],
+            "added_fact": [{**joke, "ordinary": ["球有3个破洞", "这球漏气了"]}],
+            "placeholder": [{**joke, "term": "[EMAIL]"}],
+        }
+
+        def complete(messages):
+            assert json.loads(messages[1].content) == pending["material"]
+            assert "review@example.invalid" not in "\n".join(m.content for m in messages)
+            assert "synthetic-conversation" not in messages[1].content
+            assert "同一种语言" in messages[0].content and "两个" in messages[0].content
+            return _blind_result(json.dumps({"questions": cases[mode]}, ensure_ascii=False))
+
+        provider.complete.side_effect = complete
+        saved = root / "synthetic-private/dialogue/calibration/style.json"
+        if mode == "changed":
+            write_snippets(lib, material[:-1])
+            assert post("/paraphrase/confirm", {"token": pending["token"]})[0] == 409
+            provider.complete.assert_not_called()
+            assert not saved.exists()
+            return
+        status, state = post("/paraphrase/confirm", {"token": pending["token"]})
+        provider.complete.assert_called_once()
+        usage = ledger.snapshot(datetime.now(UTC))
+        assert usage.settled_cny > 0 and usage.reserved_cny == 0
+        assert post("/paraphrase/confirm", {"token": pending["token"]})[0] == 409
+        assert not saved.exists()
+        if mode == "confirm":
+            assert status == 200 and state["count"] == 2
+            assert state["question"]["kind"] == "joke"
+            assert state["question"]["ordinary"] == joke["ordinary"]
+            status, state = post("/answer", {
+                "index": 0, "action": "save", "answer": "给漏气的球开玩笑",
+                "permission": "understand_only",
+            })
+            assert status == 200 and state["question"]["kind"] == "expression"
+            status, state = post("/answer", {
+                "index": 1, "action": "save", "answer": "先不催，耐心等等",
+            })
+            assert status == 200 and state["phase"] == "complete"
+            data = json.loads(saved.read_text())["entries"]
+            assert [(item["term"], item["meaning"]) for item in data] == [
+                ("气球部长", "给漏气的球开玩笑"), ("给耐心充个电", "先不催，耐心等等"),
+            ]
+        elif mode == "mixed":
+            assert status == 200 and state["count"] == 2 and state["question"]["kind"] == "joke"
+            status, state = post("/answer", {"index": 0, "action": "skip"})
+            assert status == 200 and state["question"]["kind"] == "closure"
+            status, state = post("/answer", {"index": 1, "action": "uncertain"})
+            assert status == 200 and state["phase"] == "complete" and not saved.exists()
+            assert post("/generate")[0] == 409
+            provider.complete.assert_called_once()
+        elif mode == "zero":
+            assert status == 200 and state["phase"] == "complete" and state["count"] == 0
+        else:
+            assert status == 502 and state["phase"] == "failed"
+    finally:
+        assert post("/finish")[0] == 200
+        client.close()
+        worker.join(timeout=5)
+        assert results.get_nowait() == 0
+
+    if mode == "confirm":
+        provider.complete.side_effect = None
+        provider.complete.return_value = _blind_result("合成正常回复")
+        monkeypatch.setattr("sys.stdin", io.StringIO("你说的气球部长，先给耐心充个电吧\n/exit\n"))
+        assert text_chat.main(argv) == 0
+        prompt = "\n".join(m.content for m in provider.complete.call_args.args[0])
+        assert "给漏气的球开玩笑" in prompt and "先不催，耐心等等" in prompt
+
+
+def _habit_rows():
+    from datetime import timedelta
+
+    exchanges = [
+        (["这个木勺还挺顺手"], ["讲真，这个确实好用"]),
+        (["这张折纸还挺好看"], ["讲真，我也觉得不错"]),
+        (["这块布还挺结实"], ["确实挺结实，讲真"]),
+        (["这把刷子还挺好用"], ["我也觉得顺手，讲真"]),
+        (["这个盒子还挺方便"], ["讲真", "确实方便"]),
+        (["这个架子还挺牢"], ["讲真", "我也觉得不错"]),
+        (["😂"], ["还有个小细节"]),
+        (["🤣"], ["而且后来又响了一声"]),
+        (["😂"], ["我先去收衣服了"]),
+        (["🤣"], ["我刚找到那支笔了"]),
+        (["刚才在公园瞧见一只狗叼着落叶"], ["它叼了几片呀？"]),
+        (["今天看见窗台上有只小鸟在转圈"], ["后来飞到哪儿啦？"]),
+        (["在路边看到一只小猫钻纸箱了"], ["哈哈，还挺逗的"]),
+        (["刚才看见两只麻雀抢一片面包"], ["哈哈，有意思"]),
+    ]
+    return [
+        PairedSnippet(
+            snippet_id=f"habit-{i}", conversation_id="synthetic-habits",
+            started_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=i),
+            source_fingerprint="a" * 64, partner_turns=front, owner_reply=reply,
+        )
+        for i, (front, reply) in enumerate(exchanges)
+    ]
+
+
+def _habit_evidence(path, rows):
+    from companion.privacy.paired_snippets import read_active_snippet_snapshot
+
+    _, revision = read_active_snippet_snapshot(path, path.with_name("deleted_ids.json"))
+    evidence = {
+        "revision": revision,
+        "observations": [
+            {"snippet_id": row.snippet_id, "scene": "emoji_continue", "branch": branch}
+            for row, branch in zip(
+                rows[6:10], ("continue", "continue", "other", "other"), strict=True,
+            )
+        ],
+    }
+    path.with_name("habit-evidence.json").write_text(json.dumps(evidence))
+    return evidence
+
+
+def test_habit_evidence_gates(tmp_path):
+    from datetime import timedelta
+
+    from companion.runtime.share_calibration import analyse_library
+
+    path = tmp_path / "library.jsonl"
+    rows = _habit_rows()
+
+    def scenes():
+        candidates, _ = analyse_library(path, include_wording=True)
+        return {item.contextual_scene: item for item in candidates if item.contextual_scene}
+
+    write_snippets(path, rows)
+    assert set(scenes()) == {"catchphrase_position", "casual_share_followup"}
+    evidence = _habit_evidence(path, rows)
+    assert {key: item.evidence for key, item in scenes().items()} == {
+        "catchphrase_position": 6, "casual_share_followup": 4, "emoji_continue": 4,
+    }
+
+    # Unbound labels, mixed text, unknown emoji, or evidence from a single event
+    # cannot make an emoji question reach the pool.
+    bad_updates = [
+        {"partner_turns": ["😂", "继续说吧"]},
+        {"partner_turns": ["[非文本消息]"]},
+        {"started_at": rows[7].started_at - timedelta(minutes=1)},
+        {"owner_reply": ["😂"]},
+        {"context_turns": ["他：你看清楚是什么了吗？"]},
+        {"privacy_flags": ["contact"]},
+    ]
+    bad = [[*rows[:6], rows[6].model_copy(update=update), *rows[7:]] for update in bad_updates]
+    for material in bad:
+        write_snippets(path, material)
+        _habit_evidence(path, material)
+        assert "emoji_continue" not in scenes()
+    write_snippets(path, rows)
+    evidence["observations"][0]["snippet_id"] = "invented-id"
+    sidecar = path.with_name("habit-evidence.json")
+    sidecar.write_text(json.dumps(evidence))
+    assert "emoji_continue" not in scenes()
+    _habit_evidence(path, rows)
+    write_snippets(path, [*rows, rows[0].model_copy(update={"snippet_id": "other"})])
+    assert "emoji_continue" not in scenes()
+    sidecar.unlink()
+
+    # A dominant position already answers the habit question.
+    dominant = [
+        rows[0].model_copy(update={
+            "snippet_id": f"dominant-{i}",
+            "started_at": rows[0].started_at + timedelta(days=i + 1),
+        })
+        for i in range(12)
+    ]
+    write_snippets(path, [*rows, *dominant])
+    assert "catchphrase_position" not in scenes()
+
+    # A different catchphrase cannot serve as a second placement of the first.
+    # An actual request to answer is not a casual share.
+    replace = {
+        2: {"owner_reply": ["确实挺结实，实话实说"]},
+        3: {"owner_reply": ["我也觉得顺手，实话实说"]},
+        4: {"owner_reply": ["讲真，这确实方便"]},
+        5: {"owner_reply": ["讲真，我也觉得不错"]},
+        10: {"partner_turns": ["刚才看见一只狗，能帮我找狗主人吗"]},
+    }
+    write_snippets(path, [row.model_copy(update=replace.get(i, {})) for i, row in enumerate(rows)])
+    assert "catchphrase_position" not in scenes()
+    assert "casual_share_followup" not in scenes()
+
+
+@pytest.mark.parametrize(("zero", "preview"), [(False, False), (True, False), (False, True)])
+def test_three_habits_through_chat_web(text_chat_project, monkeypatch, zero, preview):
+    from http.client import HTTPConnection
+    from queue import Queue
+    from threading import Thread
+    from urllib.parse import urlsplit
+
+    from companion.runtime.share_calibration import ShareCalibration
+
+    root, provider = text_chat_project
+    private = root / "synthetic-private"
+    path = private / "style/snippets/library.jsonl"
+    rows = _habit_rows()
+    write_snippets(path, rows)
+    _habit_evidence(path, rows)
+    expected = ["catchphrase_position", "emoji_continue", "casual_share_followup"]
+
+    def choose(messages):
+        data = json.loads(messages[1].content)
+        choices = {v["scene"]: v["id"] for v in data["candidates"] if v["kind"] == "contextual"}
+        assert set(expected) <= choices.keys()
+        assert "habit-6" not in messages[1].content
+        assert ("windows" in data) == preview
+        if not preview:
+            assert "讲真" not in messages[1].content
+        return _blind_result(json.dumps({
+            "questions": [] if zero else [{"id": choices[scene]} for scene in expected],
+        }))
+
+    provider.complete.side_effect = choose
+    urls, exits = Queue(), Queue()
+
+    def announce(*args, **kwargs):
+        for arg in args:
+            if isinstance(arg, str) and arg.startswith("http://127.0.0.1:"):
+                urls.put(arg)
+
+    monkeypatch.setattr("builtins.print", announce)
+    monkeypatch.setattr("sys.stdin", io.StringIO("/calibrate-web\n/exit\n"))
+    worker = Thread(
+        target=lambda: exits.put(text_chat.main(["--project-root", str(root)])), daemon=True,
+    )
+    worker.start()
+    url = urlsplit(urls.get(timeout=5))
+    connection = HTTPConnection(url.hostname, url.port, timeout=5)
+    def connect(address, timeout, source_address=None):
+        assert address == ("127.0.0.1", url.port)
+        with socket.socket() as sock:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock.dup()
+    connection._create_connection = connect
+
+    def post(path, body=None):
+        connection.request("POST", path, json.dumps(body or {}), {
+            "Origin": f"{url.scheme}://{url.netloc}", "X-Calibration-Token": url.fragment,
+            "Content-Type": "application/json",
+        })
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+
+    try:
+        assert post("/state")[1]["phase"] == "ready"
+        if preview:
+            status, pending = post("/paraphrase/preview")
+            assert status == 200 and pending["phase"] == "preview"
+            provider.complete.assert_not_called()
+            status, state = post("/paraphrase/confirm", {"token": pending["preview"]["token"]})
+        else:
+            status, state = post("/generate")
+        assert status == 200
+        if zero:
+            assert state["phase"] == "complete" and state["count"] == 0
+        else:
+            assert state["count"] == 3
+            assert state["question"]["scene"] == expected[0]
+            assert len(state["question"]["options"]) == 3
+            phrase_answer = state["question"]["options"][2]
+            status, state = post("/answer", {"index": 0, "action": "save", "answer": phrase_answer})
+            assert status == 200 and state["question"]["scene"] == expected[1]
+            status, _ = post("/answer", {"index": 1, "action": "save", "answer": "看情况"})
+            assert status == 400
+            status, state = post("/answer", {
+                "index": 1, "action": "save", "answer": "看情况：对方笑而且还有细节就继续说",
+            })
+            assert status == 200 and state["question"]["scene"] == expected[2]
+            action = "skip" if preview else "save"
+            body = {"index": 2, "action": action}
+            if not preview:
+                body["answer"] = "对方主动分享结果时，我才问过程"
+            status, state = post("/answer", body)
+            assert status == 200 and state["phase"] == "complete"
+        assert post("/finish")[0] == 200
+    finally:
+        connection.close()
+        worker.join(5)
+    assert exits.get(timeout=1) == 0
+    provider.complete.assert_called_once()
+    user = text_chat.current_user_id()
+    guidance, _ = ShareCalibration(private, user).guidance(user)
+    if zero:
+        assert not guidance
+    else:
+        assert "讲真" in guidance and phrase_answer in guidance and "还有细节就继续说" in guidance
+        assert ("轻松分享" in guidance) is not preview
+
+
+@pytest.mark.parametrize(
+    "mode", [
+        "positive", "failure", "delete", "cancel", "zero", "rank", "mixed", "misbound",
+        "ordinary_expression", "bad_contrast", "rank_empty", "rank_manual_zero",
+    ],
+)
+def test_batched_semantics_through_normal_calibration(text_chat_project, monkeypatch, mode):
+    from datetime import timedelta
+    from http.client import HTTPConnection
+    from queue import Queue
+    from threading import Thread
+    from urllib.parse import urlsplit
+
+    from companion.runtime.share_calibration import ShareCalibration
+
+    root, provider = text_chat_project
+    lib = root / "synthetic-private/style/snippets/library.jsonl"
+    subjects = ["纸舟", "木架", "玻璃杯", "彩陶", "圆石", "风筝", "纸鹤", "红雨伞", "毛衣", "画笔"]
+    triggers = [
+        "纸舟还得等一会", "木架没装完", "想看那个玻璃杯", "彩陶颜色好特别",
+        "圆石在哪边", "刚说到风筝", "雨伞得晾一下", "那件毛衣挺厚",
+        "画笔在门边", "先找一块毛毡",
+    ]
+    rows = [
+        PairedSnippet(
+            snippet_id=f"batch-{index}", conversation_id="synthetic-batch",
+            started_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=index),
+            source_fingerprint="b" * 64, partner_turns=[triggers[index]],
+            owner_reply=["先给耐心充个电" if index in (0, 6) else f"嗯嗯，我先看看{subject}"],
+            context_turns=["他：我先说说大概", "她：之前那句话我记得"],
+        )
+        for index, subject in enumerate(subjects)
+    ]
+    if mode == "mixed":
+        rows[0] = rows[0].model_copy(update={
+            "partner_turns": ["纸船还在晾", "明天有空吗"],
+            "owner_reply": ["明天有空", "纸船一会儿就干了"], "context_turns": [],
+        })
+    partial_batch = mode in {"ordinary_expression", "bad_contrast"}
+    if partial_batch:
+        rows[1] = rows[1].model_copy(update={
+            "partner_turns": ["胶水又开了，弄半天还是贴不上，真烦"],
+            "owner_reply": ["是哪一边没粘住？"], "context_turns": [],
+        })
+    if mode == "rank":
+        rows.extend(_contextual_pairs([
+            (context, term)
+            for first, second, terms in _CAP20_WORDING
+            for term in terms
+            for context in (first, second)
+        ]))
+        rows[10:] = [
+            row.model_copy(update={"started_at": row.started_at + timedelta(days=1)})
+            for row in rows[10:]
+        ]
+    singleton_pool = mode in {"rank_empty", "rank_manual_zero"}
+    if singleton_pool:
+        rows = [
+            rows[0].model_copy(update={
+                "snippet_id": f"rank-single-{i}",
+                "started_at": rows[0].started_at + timedelta(hours=i),
+                "partner_turns": [f"第{i}件材料弄半天还是不好用"],
+                "owner_reply": [f"我先看看第{i}件"],
+            })
+            for i in range(1, 25)
+        ]
+    write_snippets(lib, rows)
+    urls, exits = Queue(), Queue()
+    sent = []
+    previews = []
+    system_messages = []
+
+    def choose(messages):
+        material = json.loads(messages[1].content)
+        if "candidates" in material:
+            assert mode in {"rank", "rank_empty"} and len(material["candidates"]) > 20
+            assert all(
+                set(v) == {"id", "kind", "scene", "evidence"} for v in material["candidates"]
+            )
+            assert subjects[0] not in messages[1].content
+            sent.append("ranking")
+            if mode == "rank_empty":
+                system_messages.append(messages[0])
+                assert len(material["candidates"]) == 24
+                assert {v["evidence"] for v in material["candidates"]} == {1}
+                assert "材料" not in messages[1].content
+                return _blind_result('{"questions":[]}')
+            selected = material["candidates"][-20:]
+            return _blind_result(json.dumps({"questions": [{"id": x["id"]} for x in selected]}))
+        if mode in {"mixed", "zero", "ordinary_expression", "bad_contrast"}:
+            system_messages.append(messages[0])
+        assert messages[1].content == json.dumps(previews[len(sent)], ensure_ascii=False)
+        sent.append(material)
+        if mode == "failure" and len(sent) == 2:
+            return _blind_result('{"rows":[]}')
+        rows = []
+        for window in material["windows"]:
+            item = {"id": window["id"], "status": "ordinary", "ask": False}
+            if mode == "zero" and window["id"] == "b6":
+                item["status"] = "insufficient"
+            if partial_batch and window["id"] == "b2":
+                assert window["reply"] == ["是哪一边没粘住？"] and not window["history"]
+                item.update(status="interesting", ask=True, proposal={
+                    "kind": "other", "condition": "对方抱怨一件事迟迟做不好",
+                    "options": ["先回应对方的烦躁", "先问卡在哪一步"],
+                })
+            if mode == "misbound":
+                item["id"] += "-1"
+            if mode == "mixed" and window["context"] == ["纸船还在晾", "明天有空吗"]:
+                assert not window["history"]
+                assert window["reply"] == ["明天有空", "纸船一会儿就干了"]
+                item.update(status="interesting", ask=True, proposal={
+                    "kind": "mixed_topics", "condition": "对方同时提一件小事和一个待答问题",
+                    "options": ["先答后说的直接问题", "按对方发来消息的顺序回复"],
+                })
+            expression = {
+                "kind": "wording", "term": "给耐心充个电", "scene": "everyday",
+                "meaning": "耐心多等一会", "ordinary": "咱们再等一会儿",
+            }
+            if "先给耐心充个电" in window["reply"]:
+                if mode == "ordinary_expression":
+                    item["expression"] = expression
+                elif mode == "bad_contrast":
+                    expression["ordinary"] = window["reply"][0]
+                    item.update(status="interesting", ask=True, expression=expression)
+                elif mode not in {"zero", "mixed", "misbound"}:
+                    item.update(status="interesting", ask=True, expression=expression)
+            rows.append(item)
+            if singleton_pool:
+                item.update(status="interesting", ask=True, proposal={
+                    "kind": "other" if int(window["id"][1:]) % 2 else "wording",
+                    "condition": f"处理第{window['id'][1:]}件材料时遇到阻碍",
+                    "options": ["先回应着急的情绪", "先问是哪个步骤卡住"],
+                })
+        return _blind_result(json.dumps({"rows": rows}, ensure_ascii=False))
+
+    provider.complete.side_effect = choose
+
+    def announce(*args, **kwargs):
+        for value in args:
+            if isinstance(value, str) and value.startswith("http://127.0.0.1:"):
+                urls.put(value)
+
+    monkeypatch.setattr("builtins.print", announce)
+    monkeypatch.setattr("webbrowser.open", lambda _: None)
+    commands = "/exit\n" if mode == "positive" else "/calibrate-web\n/exit\n"
+    monkeypatch.setattr("sys.stdin", io.StringIO(commands))
+    worker = Thread(target=lambda: exits.put(text_chat.main(
+        ["--project-root", str(root)], _first_run=mode == "positive",
+    )), daemon=True)
+    worker.start()
+    url = urlsplit(urls.get(timeout=5))
+    conn = HTTPConnection(url.hostname, url.port, timeout=5)
+
+    def connect(address, timeout, source_address=None):
+        assert address == ("127.0.0.1", url.port)
+        with socket.socket() as sock:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            return sock.dup()
+
+    conn._create_connection = connect
+
+    def post(route, data=None):
+        conn.request("POST", route, json.dumps(data or {}), {
+            "Origin": f"{url.scheme}://{url.netloc}", "X-Calibration-Token": url.fragment,
+            "Content-Type": "application/json",
+        })
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+
+    def confirm_batch(preview):
+        previews.append(preview["material"])
+        return post("/batch/confirm", {"token": preview["token"]})
+
+    try:
+        initial = post("/state")[1]
+        assert initial["batch_available"]
+        rc, view = post("/batch/start")
+        assert rc == 200 and view["phase"] == "batch"
+        assert view["batch"]["total"] >= 10
+        first = view["batch"]["preview"]
+        assert len(first["material"]["windows"]) == 6
+        assert first["material"]["windows"][0]["history"] == ([] if mode == "mixed" else [
+            ["target", "我先说说大概"], ["partner", "之前那句话我记得"],
+        ])
+        assert not sent
+        if mode == "cancel":
+            rc, ended = post("/batch/finish")
+            assert rc == 200 and ended["count"] == 0 and not sent
+            assert post("/batch/confirm", {"token": first["token"]})[0] == 409
+        elif partial_batch:
+            rc, partial = confirm_batch(first)
+            assert rc == 200
+            assert partial["batch"]["reviewed"] == 5 and partial["batch"]["failed"] == 1
+            assert partial["batch"]["statuses"] == {"ordinary": 4, "interesting": 1}
+            assert post("/batch/confirm", {"token": first["token"]})[0] == 409
+            rc, ended = post("/batch/finish")
+            assert rc == 200 and ended["count"] == 1 and ended["phase"] == "active"
+            question = ended["question"]
+            assert question["source_count"] == 1 and question["history"] == []
+            assert question["reply"] == "是哪一边没粘住？"
+            assert question["options"] == ["先回应对方的烦躁", "先问卡在哪一步"]
+            assert post("/answer", {"index": 0, "action": "skip"})[1]["phase"] == "complete"
+        elif mode == "misbound":
+            rc, invalid = confirm_batch(first)
+            assert rc == 502 and invalid["batch"]["reviewed"] == 0
+            assert invalid["batch"]["failed"] == 6
+            assert post("/batch/finish")[1]["count"] == 0
+        elif singleton_pool:
+            while first is not None:
+                rc, view = confirm_batch(first)
+                assert rc == 200
+                first = view["batch"]["preview"]
+            assert view["batch"]["question_candidates"] == 24
+            assert post("/batch/finish")[1]["phase"] == "batch"
+            if mode == "rank_manual_zero":
+                rc, ended = post("/batch/finish", {"ids": []})
+                assert rc == 200 and ended["count"] == 0 and ended["phase"] == "complete"
+                assert len(sent) == 4
+            else:
+                rc, picked = post("/batch/finish", {"rank": True})
+                assert rc == 200 and picked["phase"] == "active" and picked["count"] == 2
+                assert "已在本机按场景保留 2 道代表题" in picked["message"]
+                assert len(sent) == 5 and sent[-1] == "ranking"
+                assert "证据数为1的单例也可选" in system_messages[0].content
+                assert picked["question"]["source_count"] == 1
+                rc, next_question = post("/answer", {"index": 0, "action": "skip"})
+                assert rc == 200 and next_question["question"]["source_count"] == 1
+                assert next_question["question"]["question"] != picked["question"]["question"]
+                assert post("/answer", {"index": 1, "action": "skip"})[1]["phase"] == "complete"
+        elif mode == "rank":
+            assert confirm_batch(first)[0] == 200
+            rc, selection = post("/batch/finish")
+            assert rc == 200 and selection["phase"] == "batch"
+            assert len(selection["batch"]["choices"]) > 20 and len(sent) == 1
+            rc, picked = post("/batch/finish", {"rank": True})
+            assert rc == 200 and picked["phase"] == "active" and picked["count"] == 20
+            assert len(sent) == 2 and sent[1] == "ranking"
+        else:
+            if mode == "positive":
+                removed = first["material"]["windows"][1]["id"]
+                rc, view = post("/batch/drop", {"token": first["token"], "id": removed})
+                assert rc == 200 and view["batch"]["skipped"] == 1 and not sent
+                assert post("/batch/confirm", {"token": first["token"]})[0] == 409
+                first = view["batch"]["preview"]
+            rc, view = confirm_batch(first)
+            assert rc == 200 and view["batch"]["reviewed"] == len(first["material"]["windows"])
+            assert post("/batch/confirm", {"token": first["token"]})[0] == 409
+            second = view["batch"]["preview"]
+            if mode == "delete":
+                lib.with_name("deleted_ids.json").write_text(json.dumps({
+                    "snippet_ids": [rows[0].snippet_id], "ranges": [],
+                }))
+                assert post("/batch/confirm", {"token": second["token"]})[0] == 409
+                assert len(sent) == 1 and "batch" not in post("/state")[1]
+                rc, stale = post("/batch/start")
+                assert rc == 409 and "重建片段库" in stale["message"] and len(sent) == 1
+            else:
+                if mode == "zero":
+                    assert view["batch"]["statuses"] == {"ordinary": 5, "insufficient": 1}
+                    rc, view = post("/batch/skip", {"token": second["token"]})
+                    assert rc == 200 and view["batch"]["skipped"] == 4 and len(sent) == 1
+                else:
+                    rc, view = confirm_batch(second)
+                    assert len(sent) == 2
+                    if mode == "failure":
+                        assert rc == 502 and view["batch"]["reviewed"] == 6
+                        assert view["batch"]["failed"] == 4
+                    else:
+                        assert rc == 200
+                        assert view["batch"]["reviewed"] == (9 if mode == "positive" else 10)
+                rc, ended = post("/batch/finish")
+                assert rc == 200
+                if mode == "positive":
+                    assert ended["phase"] == "active" and ended["count"] == 1
+                    assert ended["question"]["term"] == "给耐心充个电"
+                    assert post("/answer", {
+                        "index": 0, "action": "save", "answer": "请耐心等一下",
+                    })[1]["phase"] == "complete"
+                elif mode == "mixed":
+                    assert ended["phase"] == "active" and ended["count"] == 1
+                    q = ended["question"]
+                    assert q["source_count"] == 1 and q["kind"] == "preference"
+                    assert q["history"] == [] and "先答后说的直接问题" in q["options"]
+                    assert post("/answer", {"index": 0, "action": "skip"})[1]["phase"] == "complete"
+                elif mode == "failure":
+                    assert ended["phase"] == "active" and ended["count"] == 1
+                    assert ended["question"]["source_count"] == 1
+                else:
+                    assert ended["phase"] == "complete" and ended["count"] == 0
+        assert post("/finish")[0] == 200
+    finally:
+        conn.close()
+        worker.join(5)
+    assert exits.get(timeout=1) == 0
+    if mode == "ordinary_expression":
+        system = system_messages[0].content
+        assert "先找最可能改变回复的选择" in system
+        assert "先接情绪还是先问细节" in system
+        assert "措辞普通也可以问" in system
+        assert "不得补造前提" in system
+    if mode == "zero":
+        system = system_messages[0].content
+        assert '"status":"ordinary" 时必须完全省略 "expression" 键' in system
+        assert '不能填 "expression":null 或 "expression":{}' in system
+    if mode == "mixed":
+        from pydantic import ValidationError
+
+        from companion.runtime.share_batched_calibration import SemanticResult
+
+        assert system_messages[0].role == "system"
+        system = system_messages[0].content
+        assert '每行必填 "id"、"status"、"ask"' in system
+        assert "按输入顺序" in system and '"id" 逐字照抄' in system
+        example, = (line for line in system.splitlines() if line.startswith('{"rows":['))
+        parsed = SemanticResult.model_validate_json(example)
+        assert {row.status: row.ask for row in parsed.rows} == {
+            "ordinary": False, "insufficient": False, "interesting": True,
+        }
+        assert any(row.ask and row.proposal is not None for row in parsed.rows)
+        for key in ("status", "ask"):
+            missing = json.loads(example)
+            del missing["rows"][0][key]
+            with pytest.raises(ValidationError):
+                SemanticResult.model_validate_json(json.dumps(missing))
+    calibration = ShareCalibration(root / "synthetic-private", "synthetic-user")
+    guidance, terms = calibration.guidance("synthetic-user")
+    assert guidance == ""
+    assert [t.meaning for t in terms] == (["请耐心等一下"] if mode == "positive" else [])

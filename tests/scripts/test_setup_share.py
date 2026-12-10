@@ -1400,11 +1400,12 @@ def test_rebuild_without_keep_habit_card_regenerates_card(session, tmp_path, mon
     assert active_style_file(session, "habit_card_source").read_bytes() != "原版卡\n".encode()
 
 
-@pytest.mark.parametrize("format_name,target", [
-    ("standard", "2"), ("standard", "1"), ("jsonl", "2"), ("ios-backup", "1"),
+@pytest.mark.parametrize("format_name,target,batch", [
+    ("standard", "2", False), ("standard", "1", False), ("jsonl", "2", False),
+    ("ios-backup", "1", False), ("standard", "2", True),
 ])
 def test_guided_first_setup_opens_questions_before_chat(
-    session, tmp_path, monkeypatch, backup_helpers, format_name, target, capsys,
+    session, tmp_path, monkeypatch, backup_helpers, format_name, target, batch, capsys,
 ):
     from http.client import HTTPConnection
     from queue import Queue
@@ -1415,8 +1416,14 @@ def test_guided_first_setup_opens_questions_before_chat(
 
     rows = standard_rows()
     for index, row in enumerate(rows):
+        minute = index // 8 * 60 + index % 8 if batch else index
         row["timestamp"] = (datetime(2026, 1, 1, tzinfo=UTC)
-                            + timedelta(minutes=index)).isoformat()
+                            + timedelta(minutes=minute)).isoformat()
+    if batch:
+        setup._prepare_directories(session.paths)
+        gone = rows[1]["timestamp"]
+        deleted = session.paths.private / "style/snippets/deleted_ids.json"
+        deleted.write_text(json.dumps({"snippet_ids": [], "ranges": [[gone, gone]]}))
     rows[20]["text"], rows[21]["text"] = ("知道了？", "合成私文先说？")
     rows[22]["text"], rows[23]["text"] = ("很详细的合成问题", "行")
     rows[34]["text"], rows[35]["text"] = ("行", "很详细的合成回答")
@@ -1424,6 +1431,16 @@ def test_guided_first_setup_opens_questions_before_chat(
     rows[24]["text"], rows[25]["text"] = ("我们改了计划", "怎么改的？")
     rows[36]["text"], rows[37]["text"] = ("这个合成问题怎么答？", "收到")
     rows[38]["text"], rows[39]["text"] = ("周末要带合成铅笔", "周末要带合成纸张")
+    if target == "2":
+        rows[35]["text"], rows[36]["text"] = "合成时间就这样定吧", "行"
+    if batch:
+        rows[8]["text"] = "等会儿把比完赛的纸船给它颁个奖"
+        rows[13]["text"] = "它沉到水底了"
+        rows[14]["text"] = "那金牌一起沉下去吧"
+        rows[15].update(
+            direction=rows[14]["direction"], source_speaker_id=rows[14]["source_speaker_id"],
+            text="我负责拍照",
+        )
     if format_name == "ios-backup":
         backup = make_backup(backup_helpers, tmp_path / "backup", rows=rows)
         files = ("1", "1")
@@ -1452,9 +1469,29 @@ def test_guided_first_setup_opens_questions_before_chat(
     monkeypatch.setattr("webbrowser.open", opened)
     provider = Mock()
     calls = []
+    approved = []
 
     def complete(messages):
-        if not calls:
+        if batch and len(calls) < 2:
+            material = json.loads(messages[1].content)
+            assert messages[1].content == json.dumps(approved[len(calls)], ensure_ascii=False)
+            reviewed = []
+            for window in material["windows"]:
+                row = {"id": window["id"], "status": "insufficient", "ask": False}
+                if "那金牌一起沉下去吧" in window["reply"]:
+                    assert ["target", rows[8]["text"]] in window["history"]
+                    assert window["reply"] == [rows[14]["text"], rows[15]["text"]]
+                    row.update(status="interesting", ask=True, proposal={
+                        "kind": "playful_reframe", "condition": "前面已把小物件当角色玩",
+                        "options": ["沿着前面的角色设定继续", "先回应现实情况"],
+                    })
+                reviewed.append(row)
+            result = json.dumps({"rows": reviewed}, ensure_ascii=False)
+        elif batch:
+            assert "固定合成偏好：先顺着设定再回应现实" in messages[0].content
+            assert rows[8]["text"] not in messages[0].content
+            result = "合成正常回复"
+        elif not calls:
             features = json.loads(messages[-1].content)
             assert features["signals"]["pairs"] > 0
             assert sum(features["signals"]["reply_length"].values()) == features["signals"]["pairs"]
@@ -1522,26 +1559,62 @@ def test_guided_first_setup_opens_questions_before_chat(
         with pytest.raises(ShareSessionBusy), share_session_lock(session.paths.runtime):
             pytest.fail("first-run web must keep the setup lock")
         state = post("/state")
-        assert state["phase"] == "active"
-        assert state["uncertainty"] == "追问出现的时机仍需确认"
-        assert state["question"]["kind"] in {"followup", "closure"}
-        assert len(calls) == 1
-        assert state["question"]["question"] == "合成问题需要追问吗？"
-        state = post("/answer", {"index": 0, "action": "save", "answer": "核验首启确认答案"})
-        fact_saved = False
-        while state["phase"] == "active":
-            data = {"index": state["index"], "action": "skip"}
-            if state["question"]["kind"] == "fact":
-                data.update(action="save", answer="周末要带合成书签", scope="temporary")
-                fact_saved = True
-            state = post("/answer", data)
-        assert fact_saved
+        assert state["phase"] in ({"empty", "ready"} if batch else {"ready"})
+        assert state["batch_available"] and not calls
+        if batch:
+            state = post("/batch/start")
+            progress = state["batch"]
+            assert progress["total"] > 6 and not calls
+            assert progress["active"] == progress["total"] + sum(progress["excluded"].values())
+            assert progress["history_windows"]["over_four"] >= 1
+            assert any(w["history"] for w in state["batch"]["preview"]["material"]["windows"])
+            for _ in range(2):
+                preview = state["batch"]["preview"]
+                approved.append(preview["material"])
+                assert rows[2]["text"] not in json.dumps(approved[-1], ensure_ascii=False)
+                state = post("/batch/confirm", {"token": preview["token"]})
+            assert state["batch"]["reviewed"] > 6
+            assert state["batch"]["statuses"]["interesting"] == 1
+            assert state["batch"]["statuses"]["insufficient"] == state["batch"]["reviewed"] - 1
+            state = post("/batch/finish")
+            while state["phase"] == "active" and state["question"]["kind"] != "preference":
+                state = post("/answer", {"index": state["index"], "action": "skip"})
+            assert state["phase"] == "active"
+            assert state["batch_summary"]["proposals"] == {"playful_reframe": 1}
+            q = state["question"]
+            assert q["source_count"] == 1 and ["target", rows[8]["text"]] in q["history"]
+            state = post("/answer", {
+                "index": state["index"], "action": "save",
+                "answer": "固定合成偏好：先顺着设定再回应现实",
+            })
+            while state["phase"] == "active":
+                state = post("/answer", {"index": state["index"], "action": "skip"})
+        else:
+            state = post("/generate")
+            assert state["phase"] == "active"
+            assert state["uncertainty"] == "追问出现的时机仍需确认"
+            assert state["question"]["kind"] in {"followup", "closure"}
+            assert len(calls) == 1
+            assert state["question"]["question"] == "合成问题需要追问吗？"
+            state = post("/answer", {"index": 0, "action": "save", "answer": "核验首启确认答案"})
+            fact_saved = False
+            while state["phase"] == "active":
+                data = {"index": state["index"], "action": "skip"}
+                if state["question"]["kind"] == "fact":
+                    data.update(action="save", answer="周末要带合成书签", scope="temporary")
+                    fact_saved = True
+                state = post("/answer", data)
+            assert fact_saved
     finally:
         post("/finish")
         connection.close()
     assert outcome.get(timeout=10) == 0
     thread.join(timeout=2)
-    assert len(calls) == 2 and not thread.is_alive()
+    assert len(calls) == (3 if batch else 2) and not thread.is_alive()
+    if batch:
+        answer(monkeypatch, "新的合成重开消息", "/exit")
+        assert text_chat.main([]) == 0
+        assert len(calls) == 4
     config = json.loads(config_path(session).read_text(encoding="utf-8"))
     style = config["snippet_style"]
     snippets = read_snippets(session.paths.private / style["library_source"])
@@ -1551,6 +1624,10 @@ def test_guided_first_setup_opens_questions_before_chat(
     partner_lines = {row["text"] for row in rows if row["direction"] == opposite}
     assert all(set(item.owner_reply) <= owner_lines for item in snippets)
     assert all(set(item.partner_turns) <= partner_lines for item in snippets)
+    history = [tuple(line.split("：", 1)) for item in snippets for line in item.context_turns]
+    assert history
+    assert all(line in (owner_lines if role == "他" else partner_lines) for role, line in history)
+
     assert any("模仿哪一方" in prompt for prompt in prompts)
     assert all(call.kwargs["config"].model == "synthetic-onboarding"
                and call.kwargs["api_key"].get_secret_value() == SYNTHETIC_KEY
@@ -1562,7 +1639,7 @@ def test_guided_first_setup_opens_questions_before_chat(
     "mode", ["skip", "bad-model", "empty-candidates", "budget", "dynamic-zero", "dynamic-skip"],
 )
 def test_guided_setup_keeps_chat_available_without_questions(
-    session, tmp_path, monkeypatch, mode, capsys,
+    session, tmp_path, monkeypatch, mode,
 ):
     from companion.dialogue import composition
     from companion.dialogue.models import ProviderResult
@@ -1570,10 +1647,12 @@ def test_guided_setup_keeps_chat_available_without_questions(
 
     rows = standard_rows()
     if mode in {"bad-model", "budget"}:
-        rows[21]["text"] = "怎么继续？"
+        rows[20]["text"], rows[21]["text"] = "合成项目有进展", "怎么继续？"
     if mode.startswith("dynamic-"):
         for index in range(0, len(rows), 2):
-            rows[index]["text"] = f"合成前文{index}，我先睡了"
+            rows[index]["text"] = (
+                "走了一天路，我先睡了" if index % 4 else "明早还要赶车，准备睡觉"
+            )
             rows[index + 1]["text"] = "晚安呀"
     if mode == "budget":
         from companion.dialogue.usage import BudgetExceeded, MonthlyUsageLedger
@@ -1600,17 +1679,25 @@ def test_guided_setup_keeps_chat_available_without_questions(
 
     provider.complete.side_effect = complete
     monkeypatch.setattr(composition, "OpenAICompatibleProvider", Mock(return_value=provider))
+    from companion.runtime import share_calibration_web
+
+    def use_browser(web):
+        assert web.page.state()["batch_available"]
+        assert not provider.complete.called
+        if mode == "empty-candidates":
+            assert web.page.phase == "empty"
+        else:
+            status, result = web.generate()
+            if mode == "dynamic-zero":
+                assert status == 200 and result["phase"] == "complete"
+            else:
+                assert status == 502 and result["phase"] == "failed"
+
+    monkeypatch.setattr(share_calibration_web.CalibrationWeb, "serve", use_browser)
     assert setup.main(args) == 0
     assert config_path(session).exists()
     assert provider.complete.call_count == (mode in {"bad-model", "dynamic-zero"})
-    open_browser.assert_not_called()
-    output = capsys.readouterr().out
-    if mode in {"bad-model", "budget"}:
-        assert "分析或出题暂未完成" in output
-    if mode == "dynamic-zero":
-        assert "本轮没有选出需要确认的问题" in output
-    if mode == "empty-candidates":
-        assert "没有找到适合校准的片段" in output
+    assert open_browser.call_count == int(bool(accepted))
     answer(monkeypatch, "/exit")
     assert text_chat.main([]) == 0
 

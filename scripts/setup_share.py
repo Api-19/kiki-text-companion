@@ -28,11 +28,12 @@ from companion.dialogue.config import load_dialogue_config
 from companion.dialogue.models import BudgetConfig, ProviderConfig
 from companion.importer import ios_wechat_backup as ios
 from companion.importer.standard_json import StandardJsonAdapter
-from companion.privacy.paired_snippets import read_snippets
+from companion.privacy.paired_snippets import read_active_snippet_snapshot, read_snippets
 from companion.privacy.veiled import load_veiled_terms
 from companion.runtime.local_identity import current_user_id
 from companion.runtime.private_paths import ensure_private_directory, reject_link_ancestors
 from companion.runtime.settings import load_settings
+from companion.runtime.share_batched_calibration import BATCH_CONTEXT_MESSAGES
 from companion.runtime.share_credentials import (
     CredentialError,
     credential_slot,
@@ -52,7 +53,7 @@ CONSENT_TEXT = """请两位分别确认同意使用这段聊天设置分享模�
 只自动脱敏固定格式信息，不自动识别人名、地名、学校或单位。
 人名、地名、学校、单位等信息不会被替换，会随聊天片段原样发送给你选择的云端模型服务。
 第三方导出工具可能违反微信用户协议，由使用者自行判断。
-设置阶段先在本机分析。只有明确选择开始分析并出题，才会向模型发送匿名统计；是否像本人未经人工验证。"""
+设置阶段先在本机分析。校准网页会在发送匿名统计或本批预览片段前分别征求同意；是否像本人未经人工验证。"""
 OWNER_CONSENT_PROMPT = "被模仿的人（主人）如同意，请输入“同意”两个字后回车："
 PARTNER_CONSENT_PROMPT = "陪聊的人（对方）如同意，请输入“同意”两个字后回车："
 OWNER_PRONOUN_PROMPT = "被模仿的人是男生还是女生？输入 他 或 她（直接回车为 他）："
@@ -276,12 +277,20 @@ def _build_library(
             raise _SetupStageError("片段库")
         if staged:
             shutil.copy2(deleted_path, snippets / "deleted_ids.json")
+    exclusions = snippets / "deleted_ids.json"
+    prior_exclusions = exclusions.read_bytes() if exclusions.exists() else None
     if build_paired_snippets.main([
         "--chat", str(standard), "--terms", str(terms_path),
         "--out-dir", str(snippets), "--direction-mapping", "--exclude-near-nontext",
-        "--target-direction", target,
+        "--target-direction", target, "--context-turns", str(BATCH_CONTEXT_MESSAGES),
     ]) != 0:
         raise _SetupStageError("片段库")
+
+    if (exclusions.read_bytes() if exclusions.exists() else None) != prior_exclusions:
+        raise _SetupStageError("片段库删除记录已改变")
+    if prior_exclusions is not None:
+        _, revision = read_active_snippet_snapshot(snippets / "library.jsonl", exclusions)
+        _write_json(snippets / "batch-source-revision.json", {"revision": revision})
 
     if keep_habit_card:
         if staged:
@@ -638,9 +647,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"样本结论：{'通过' if len(library) >= 30 else '证据不足'}")
             print(CHECK_SUMMARY_TEXT)
             if args.guided:
-                print("将使用你的模型分析匿名统计并出题，可能计费。聊天片段只在本机对照。")
+                print("校准网页可选择匿名出题或预览分批材料。使用模型可能计费。")
                 try:
-                    accepted = input("输入「开始」分析并出题，直接回车跳过：").strip() == "开始"
+                    accepted = input("输入「开始」打开校准网页，直接回车跳过：").strip() == "开始"
                 except (EOFError, KeyboardInterrupt):
                     accepted = False
                 if accepted:

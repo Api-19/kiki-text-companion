@@ -55,7 +55,7 @@ legend, label[for] { display: block; font-weight: 650; margin-bottom: 6px; }
   overflow-wrap: anywhere;
 }
 .choice:has(input:checked) { background: #e8f2eb; border-color: #45816c; }
-input[type="radio"] { accent-color: #175d4b; flex: none; }
+input[type="radio"], input[type="checkbox"] { accent-color: #175d4b; flex: none; }
 textarea {
   color: inherit;
   background: #fff;
@@ -75,3 +75,6 @@ textarea {
   .panel { padding: 17px; }
   #work { grid-template-columns: 1fr; }
 }
+
+#batch-finish { margin-top: 16px; }
+#preview pre, #batch-windows pre { white-space: pre-wrap; overflow-wrap: anywhere; }

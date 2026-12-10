@@ -17,20 +17,65 @@
       <h2 id="status-title">正在连接本机聊天</h2>
       <p id="status-description"></p>
       <button id="generate" type="button" hidden>开始出题</button>
+      <button id="batch-start" type="button" hidden>分批审查聊天</button>
+      <button id="paraphrase" type="button" class="quiet" hidden>改写对照找梗和用词</button>
+    </section>
+    <section id="preview" class="panel" aria-labelledby="preview-title" hidden>
+      <h2 id="preview-title">确认发送改写材料</h2>
+      <p id="preview-target"></p>
+      <p>下面正是将发送的片段。自动脱敏无法识别所有私人内容，请逐条检查。
+        点击同意后调用一次模型并可能计费；取消不会调用。</p>
+      <ol id="preview-windows"></ol>
+      <details>
+        <summary>同批发送的匿名候选和统计</summary>
+        <pre id="preview-statistics"></pre>
+      </details>
+      <div class="actions">
+        <button id="paraphrase-confirm" type="button">同意发送并开始对照</button>
+        <button id="paraphrase-cancel" type="button" class="quiet">取消</button>
+      </div>
+    </section>
+    <section id="batch-review" class="panel" aria-labelledby="batch-title" hidden>
+      <h2 id="batch-title">分批审查聊天</h2>
+      <p id="batch-progress" aria-live="polite"></p>
+      <p id="batch-status"></p>
+      <div id="batch-preview" hidden>
+        <p id="batch-target"></p>
+        <p>下方是本批会发送的片段，用于判断个人用语和回应习惯。请检查自动脱敏结果，可移除片段或跳过整批。每次同意发送只审查本批，并可能计费。</p>
+        <ol id="batch-windows"></ol>
+        <div class="actions">
+          <button id="batch-confirm" type="button">同意发送本批</button>
+          <button id="batch-skip" type="button" class="quiet">跳过本批</button>
+        </div>
+      </div>
+      <div id="batch-ranking" hidden>
+        <p>候选超过 20 道。可在本机选最多 20 道，也可让模型按价值筛选。匿名筛选只发送候选编号、类别和计数，额外调用一次，可能计费。</p>
+        <div id="batch-choices"></div>
+        <div class="actions">
+          <button id="batch-manual" type="button">使用我选的题</button>
+          <button id="batch-rank" type="button" class="quiet">同意匿名筛选</button>
+        </div>
+      </div>
+      <button id="batch-finish" type="button" class="quiet">停止审查并查看题目</button>
     </section>
     <div id="work" hidden>
       <aside class="panel context" aria-labelledby="context-title">
         <h2 id="context-title">本机对照片段</h2>
         <dl>
+          <dt id="question-history-label" hidden>较早对话</dt>
+          <dd id="question-history" hidden></dd>
           <dt>对方</dt>
           <dd id="context"></dd>
           <dt id="reply-label">原回复</dt>
           <dd id="reply"></dd>
+          <dt id="ordinary-label" hidden>模型给出的普通回法</dt>
+          <dd id="ordinary" hidden></dd>
         </dl>
       </aside>
       <section class="panel question" aria-labelledby="question-title">
         <p id="progress" class="progress"></p>
         <p id="uncertainty" hidden></p>
+        <p id="question-source" hidden></p>
         <h2 id="question-title" tabindex="-1"></h2>
         <form id="answer">
           <div id="fields"></div>
