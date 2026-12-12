@@ -2273,7 +2273,9 @@ def test_three_habits_through_chat_web(text_chat_project, monkeypatch, zero, pre
 @pytest.mark.parametrize(
     "mode", [
         "positive", "failure", "delete", "cancel", "zero", "rank", "mixed", "misbound",
-        "ordinary_expression", "bad_contrast", "rank_empty", "rank_manual_zero",
+        "ordinary_expression", "bad_contrast", "rank_empty", "rank_manual_zero", "rank_invalid",
+        "rank_short", "rank_delete", "rank_duplicate", "duplicate_preference",
+        "live_preference", "live_location", "live_itinerary",
     ],
 )
 def test_batched_semantics_through_normal_calibration(text_chat_project, monkeypatch, mode):
@@ -2308,24 +2310,27 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
             "partner_turns": ["纸船还在晾", "明天有空吗"],
             "owner_reply": ["明天有空", "纸船一会儿就干了"], "context_turns": [],
         })
-    partial_batch = mode in {"ordinary_expression", "bad_contrast"}
+    bad_options = {
+        "duplicate_preference": ["先问对方在哪", "先询问对方在哪里"],
+        "live_preference": ["直接告诉对方自己正在做什么", "先问对方为什么想知道"],
+        "live_location": ["直接报自己现在在哪", "先问对方为什么想知道"],
+        "live_itinerary": ["交代模仿对象今天的行程", "先问对方为什么想知道"],
+    }
+    bad_preference = mode in bad_options
+    partial_batch = bad_preference or mode in {"ordinary_expression", "bad_contrast"}
     if partial_batch:
         rows[1] = rows[1].model_copy(update={
             "partner_turns": ["胶水又开了，弄半天还是贴不上，真烦"],
             "owner_reply": ["是哪一边没粘住？"], "context_turns": [],
         })
-    if mode == "rank":
-        rows.extend(_contextual_pairs([
-            (context, term)
-            for first, second, terms in _CAP20_WORDING
-            for term in terms
-            for context in (first, second)
-        ]))
-        rows[10:] = [
-            row.model_copy(update={"started_at": row.started_at + timedelta(days=1)})
-            for row in rows[10:]
-        ]
-    singleton_pool = mode in {"rank_empty", "rank_manual_zero"}
+    if bad_preference:
+        rows[0] = rows[0].model_copy(update={
+            "partner_turns": ["你现在在哪儿？"], "owner_reply": ["在家"],
+        })
+        rows[1] = rows[1].model_copy(update={
+            "partner_turns": ["你现在在哪里呀？"], "owner_reply": ["怎么突然问我位置"],
+        })
+    singleton_pool = mode.startswith("rank")
     if singleton_pool:
         rows = [
             rows[0].model_copy(update={
@@ -2333,33 +2338,54 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
                 "started_at": rows[0].started_at + timedelta(hours=i),
                 "partner_turns": [f"第{i}件材料弄半天还是不好用"],
                 "owner_reply": [f"我先看看第{i}件"],
+                "context_turns": ["他：无关前文测试", *rows[0].context_turns],
             })
             for i in range(1, 25)
         ]
+        if mode == "rank_short":
+            rows[2] = rows[2].model_copy(update={"owner_reply": ["我先看看 test@example.org"]})
     write_snippets(lib, rows)
     urls, exits = Queue(), Queue()
     sent = []
     previews = []
     system_messages = []
+    scoring_previews = []
 
     def choose(messages):
         material = json.loads(messages[1].content)
-        if "candidates" in material:
-            assert mode in {"rank", "rank_empty"} and len(material["candidates"]) > 20
-            assert all(
-                set(v) == {"id", "kind", "scene", "evidence"} for v in material["candidates"]
-            )
-            assert subjects[0] not in messages[1].content
+        if "questions" in material:
+            assert 4 <= len(material["questions"]) <= 6
+            assert material == scoring_previews[len(sent) - 4]
+            assert all("condition" in v and len(v["options"]) == 2 for v in material["questions"])
+            assert all(v["evidence"]["history"][0][0] == "target" for v in material["questions"])
+            assert "无关前文测试" not in messages[1].content
+            assert "rank-single-" not in messages[1].content
+            assert "test@example.org" not in messages[1].content
+            assert all(set(v) == {"question", "options", "condition", "id", "evidence"}
+                       for v in material["questions"])
             sent.append("ranking")
-            if mode == "rank_empty":
-                system_messages.append(messages[0])
-                assert len(material["candidates"]) == 24
-                assert {v["evidence"] for v in material["candidates"]} == {1}
-                assert "材料" not in messages[1].content
-                return _blind_result('{"questions":[]}')
-            selected = material["candidates"][-20:]
-            return _blind_result(json.dumps({"questions": [{"id": x["id"]} for x in selected]}))
-        if mode in {"mixed", "zero", "ordinary_expression", "bad_contrast"}:
+            ranked, rejected = [], []
+            ids = sorted((item["id"] for item in material["questions"]),
+                         key=lambda identifier: -int(identifier[1:]))
+            for identifier in ids:
+                number = int(identifier[1:])
+                if mode == "rank_empty" or number == 2:
+                    rejected.append({"id": identifier, "why": "e"})
+                elif mode == "rank_short" and (
+                    number in {3, 4} or (number == 5 and len(sent) <= 8)
+                ):
+                    rejected.append({"id": identifier, "why": "c" if number < 5 else "v"})
+                else:
+                    ranked.append({
+                        "id": identifier, "why": "v",
+                        "key": "same-choice" if number in {1, 24} else f"choice-{number}",
+                    })
+            if mode == "rank_invalid":
+                ranked[0]["id"] = "q999"
+            if mode == "rank_duplicate":
+                rejected.append({"id": ranked[0]["id"], "why": "e"})
+            return _blind_result(json.dumps({"ranked": ranked, "rejected": rejected}))
+        if partial_batch or mode in {"mixed", "zero"}:
             system_messages.append(messages[0])
         assert messages[1].content == json.dumps(previews[len(sent)], ensure_ascii=False)
         sent.append(material)
@@ -2370,11 +2396,23 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
             item = {"id": window["id"], "status": "ordinary", "ask": False}
             if mode == "zero" and window["id"] == "b6":
                 item["status"] = "insufficient"
-            if partial_batch and window["id"] == "b2":
+            if bad_preference and window["id"] == "b2":
+                item.update(status="interesting", ask=True, proposal={
+                    "kind": "other", "condition": "对方问你现在在哪里",
+                    "options": ["先问对方为什么想知道", "委婉说明没法确认位置"],
+                })
+            elif partial_batch and window["id"] == "b2":
                 assert window["reply"] == ["是哪一边没粘住？"] and not window["history"]
                 item.update(status="interesting", ask=True, proposal={
                     "kind": "other", "condition": "对方抱怨一件事迟迟做不好",
                     "options": ["先回应对方的烦躁", "先问卡在哪一步"],
+                })
+            if bad_preference and window["id"] == "b1":
+                assert "角色" in messages[0].content and "单一" in messages[0].content
+                assert "当前位置" in messages[0].content
+                item.update(status="interesting", ask=True, proposal={
+                    "kind": "other", "condition": "对方问你现在在哪里",
+                    "options": bad_options[mode],
                 })
             if mode == "misbound":
                 item["id"] += "-1"
@@ -2395,7 +2433,7 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
                 elif mode == "bad_contrast":
                     expression["ordinary"] = window["reply"][0]
                     item.update(status="interesting", ask=True, expression=expression)
-                elif mode not in {"zero", "mixed", "misbound"}:
+                elif not bad_preference and mode not in {"zero", "mixed", "misbound"}:
                     item.update(status="interesting", ask=True, expression=expression)
             rows.append(item)
             if singleton_pool:
@@ -2453,7 +2491,7 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
         assert view["batch"]["total"] >= 10
         first = view["batch"]["preview"]
         assert len(first["material"]["windows"]) == 6
-        assert first["material"]["windows"][0]["history"] == ([] if mode == "mixed" else [
+        assert first["material"]["windows"][0]["history"][-2:] == ([] if mode == "mixed" else [
             ["target", "我先说说大概"], ["partner", "之前那句话我记得"],
         ])
         assert not sent
@@ -2471,8 +2509,12 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
             assert rc == 200 and ended["count"] == 1 and ended["phase"] == "active"
             question = ended["question"]
             assert question["source_count"] == 1 and question["history"] == []
-            assert question["reply"] == "是哪一边没粘住？"
-            assert question["options"] == ["先回应对方的烦躁", "先问卡在哪一步"]
+            if bad_preference:
+                assert question["reply"] == "怎么突然问我位置"
+                assert question["options"] == ["先问对方为什么想知道", "委婉说明没法确认位置"]
+            else:
+                assert question["reply"] == "是哪一边没粘住？"
+                assert question["options"] == ["先回应对方的烦躁", "先问卡在哪一步"]
             assert post("/answer", {"index": 0, "action": "skip"})[1]["phase"] == "complete"
         elif mode == "misbound":
             rc, invalid = confirm_batch(first)
@@ -2486,29 +2528,66 @@ def test_batched_semantics_through_normal_calibration(text_chat_project, monkeyp
                 first = view["batch"]["preview"]
             assert view["batch"]["question_candidates"] == 24
             assert post("/batch/finish")[1]["phase"] == "batch"
-            if mode == "rank_manual_zero":
+            rc, preview_state = post("/batch/finish", {"rank": True})
+            assert rc == 200 and preview_state["phase"] == "batch" and len(sent) == 4
+            preview = preview_state["rank_preview"]
+            scoring_previews.extend(preview["requests"])
+            assert len(scoring_previews) == 20
+            rounds = [
+                [[item["id"] for item in request["questions"]] for request in requests]
+                for requests in (scoring_previews[i:i + 4] for i in range(0, 20, 4))
+            ]
+            positions = [
+                {identifier: index for group in groups for index, identifier in enumerate(group)}
+                for groups in rounds
+            ]
+            assert all(sum(map(len, groups)) == 24 for groups in rounds)
+            assert all(set(round_positions) == {f"q{i}" for i in range(1, 25)}
+                       for round_positions in positions)
+            assert all(len(set(group_a) & set(group_b)) <= 2
+                       for group_a in rounds[0] for group_b in rounds[1])
+            assert all(len({layout[identifier] for layout in positions}) >= 4
+                       for identifier in positions[0])
+            assert all(positions[0][identifier] != positions[1][identifier]
+                       for identifier in positions[0])
+            assert post("/batch/finish", {"rank": True})[1]["rank_preview"]["requests"] == (
+                scoring_previews
+            )
+            preview = post("/state")[1]["rank_preview"]
+            assert len(sent) == 4
+            token = preview["token"]
+            if mode == "rank_delete":
+                lib.with_name("deleted_ids.json").write_text(json.dumps({
+                    "snippet_ids": [rows[0].snippet_id], "ranges": [],
+                }))
+                assert post("/batch/finish", {"rank": True, "rank_token": token})[0] == 409
+                assert len(sent) == 4 and "rank_preview" not in post("/state")[1]
+            elif mode == "rank_manual_zero":
+                assert "rank_preview" not in post("/batch/finish", {"cancel_rank": True})[1]
+                assert post("/batch/finish", {"rank": True, "rank_token": token})[0] == 409
                 rc, ended = post("/batch/finish", {"ids": []})
                 assert rc == 200 and ended["count"] == 0 and ended["phase"] == "complete"
                 assert len(sent) == 4
             else:
-                rc, picked = post("/batch/finish", {"rank": True})
-                assert rc == 200 and picked["phase"] == "active" and picked["count"] == 2
-                assert "已在本机按场景保留 2 道代表题" in picked["message"]
-                assert len(sent) == 5 and sent[-1] == "ranking"
-                assert "证据数为1的单例也可选" in system_messages[0].content
-                assert picked["question"]["source_count"] == 1
-                rc, next_question = post("/answer", {"index": 0, "action": "skip"})
-                assert rc == 200 and next_question["question"]["source_count"] == 1
-                assert next_question["question"]["question"] != picked["question"]["question"]
-                assert post("/answer", {"index": 1, "action": "skip"})[1]["phase"] == "complete"
-        elif mode == "rank":
-            assert confirm_batch(first)[0] == 200
-            rc, selection = post("/batch/finish")
-            assert rc == 200 and selection["phase"] == "batch"
-            assert len(selection["batch"]["choices"]) > 20 and len(sent) == 1
-            rc, picked = post("/batch/finish", {"rank": True})
-            assert rc == 200 and picked["phase"] == "active" and picked["count"] == 20
-            assert len(sent) == 2 and sent[1] == "ranking"
+                rc, picked = post("/batch/finish", {"rank": True, "rank_token": token})
+                if mode in {"rank_invalid", "rank_duplicate"}:
+                    assert rc == 502 and len(sent) == 5 and len(picked["batch"]["choices"]) == 24
+                    assert post("/batch/finish", {"ids": ["q24"]})[1]["count"] == 1
+                elif mode == "rank_empty":
+                    assert rc == 200 and picked["phase"] == "complete" and picked["count"] == 0
+                else:
+                    assert rc == 200 and picked["phase"] == "active" and len(sent) == 24
+                    assert picked["count"] == (19 if mode == "rank_short" else 20)
+                    conditions = []
+                    while picked["phase"] == "active":
+                        conditions.append(picked["question"]["scenario"])
+                        picked = post("/answer", {"index": picked["index"], "action": "skip"})[1]
+                    assert "处理第24件材料时遇到阻碍" in conditions
+                    assert "处理第1件材料时遇到阻碍" not in conditions
+                    assert "处理第2件材料时遇到阻碍" not in conditions
+                    assert conditions.index("处理第24件材料时遇到阻碍") < conditions.index(
+                        "处理第21件材料时遇到阻碍",
+                    )
         else:
             if mode == "positive":
                 removed = first["material"]["windows"][1]["id"]

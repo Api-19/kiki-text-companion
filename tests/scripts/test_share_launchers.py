@@ -115,7 +115,10 @@ def test_launcher_commands(suffix):
         assert chat.index(check) < chat.index('set "COMPANION_')
         assert "if errorlevel 1 (\n    echo 请先运行“开始设置”\n    goto finish\n)" in chat
     assert ('"$@"' if suffix == ".command" else "%*") in setup
-    assert "安装依赖失败，请检查网络后重试" in setup
+    if suffix == ".bat":
+        assert "pip 安装依赖失败，请查看上方的具体错误后重试" in setup
+    else:
+        assert "安装依赖失败，请检查网络后重试" in setup
     assert "开始设置" in chat
 
 
@@ -222,6 +225,18 @@ def test_windows_setup_existing_invalid_venv_branch():
     assert setup.index(check) < setup.index(branch) < setup.index("py -3.12")
     assert "rmdir" not in setup.lower()
     assert "del " not in setup.lower()
+
+
+def test_windows_setup_repairs_pip_before_install():
+    setup = (LAUNCHERS / "开始设置.bat").read_text(encoding="utf-8")
+    repair = setup.split(":install\n", 1)[1].split("-m pip install", 1)[0]
+    python = r'"%REPO_ROOT%\.venv\Scripts\python.exe"'
+    check = f"{python} -m pip --version"
+    ensure = f"{python} -m ensurepip --upgrade"
+    assert repair.index(check) < repair.index(ensure) < repair.rindex(check)
+    assert "goto missing_pip" in repair
+    failure = setup.split(":missing_pip\n", 1)[1].split(":finish\n", 1)[0]
+    assert "pip" in failure and "Python 3.12" in failure and "网络" not in failure
 
 
 def test_setup_document():

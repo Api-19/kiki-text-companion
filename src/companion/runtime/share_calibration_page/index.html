@@ -49,14 +49,23 @@
         </div>
       </div>
       <div id="batch-ranking" hidden>
-        <p>候选超过 20 道。可在本机选最多 20 道，也可让模型按价值筛选。匿名筛选只发送候选编号、类别和计数，额外调用一次，可能计费。</p>
+        <p>候选超过 20 道。可在本机选最多 20 道，也可先预览需要发给模型评分的材料。</p>
         <div id="batch-choices"></div>
         <div class="actions">
           <button id="batch-manual" type="button">使用我选的题</button>
-          <button id="batch-rank" type="button" class="quiet">同意匿名筛选</button>
+          <button id="batch-rank" type="button" class="quiet">预览评分材料</button>
         </div>
       </div>
       <button id="batch-finish" type="button" class="quiet">停止审查并查看题目</button>
+    </section>
+    <section id="rank-preview" class="panel" hidden>
+      <h2>确认发送问卷评分材料</h2>
+      <p id="rank-summary"></p>
+      <p>每题比较五轮，每批最多六题。材料包括题干、条件和选项。history 是最近两条以内的前文，target 指模仿对象，partner 指对话另一方。trigger 是对方的消息，reply 是模仿对象的回复。</p>
+      <p>确认后会依次发送以下所有批次。请先逐批核对，如有可识别信息，请取消并手动选题。</p>
+      <pre id="rank-material" tabindex="0"></pre>
+      <button id="rank-confirm" type="button">同意发送并评分</button>
+      <button id="rank-cancel" type="button" class="quiet">取消并手动选题</button>
     </section>
     <div id="work" hidden>
       <aside class="panel context" aria-labelledby="context-title">

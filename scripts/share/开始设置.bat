@@ -30,13 +30,26 @@ goto finish
 %PYTHON% -m venv "%REPO_ROOT%\.venv"
 if errorlevel 1 goto finish
 :install
+"%REPO_ROOT%\.venv\Scripts\python.exe" -m pip --version >nul 2>&1
+if not errorlevel 1 goto install_dependencies
+"%REPO_ROOT%\.venv\Scripts\python.exe" -m ensurepip --upgrade
+if errorlevel 1 goto missing_pip
+"%REPO_ROOT%\.venv\Scripts\python.exe" -m pip --version >nul 2>&1
+if errorlevel 1 goto missing_pip
+
+:install_dependencies
 "%REPO_ROOT%\.venv\Scripts\python.exe" -m pip install -q -e ".[share]"
 if errorlevel 1 (
-    echo 安装依赖失败，请检查网络后重试
+    echo pip 安装依赖失败，请查看上方的具体错误后重试
     goto finish
 )
 "%REPO_ROOT%\.venv\Scripts\python.exe" "%REPO_ROOT%\scripts\setup_share.py" %*
 set "RESULT=%ERRORLEVEL%"
+
+goto finish
+
+:missing_pip
+echo 项目里的 .venv 缺少可用的 pip，且本机 ensurepip 修复失败。请检查或修复官方 Python 3.12 安装及其 pip 组件，再运行“开始设置”。现有 .venv 已保留。
 
 :finish
 pause

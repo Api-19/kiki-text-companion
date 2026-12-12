@@ -20,7 +20,8 @@ from companion.privacy.paired_snippets import ActiveSnippetReadError
 from companion.runtime.share_batched_calibration import (
     BatchRebuildRequired,
     BatchReview,
-    local_representative_questions,
+    RankPreview,
+    prepare_rank,
     rank_questions,
 )
 from companion.runtime.share_calibration import (
@@ -86,6 +87,8 @@ class BatchFinish(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     rank: bool = False
+    rank_token: str | None = Field(default=None, min_length=1, max_length=40)
+    cancel_rank: bool = False
     ids: list[str] | None = Field(default=None, max_length=MAX_DYNAMIC_QUESTIONS)
 
 
@@ -112,6 +115,7 @@ class CalibrationPage:
         self.batch: BatchReview | None = None
         self.batch_summary: dict | None = None
         self.ranking_attempted = False
+        self.rank_preview: RankPreview | None = None
         self.candidates = candidates
         self.signals = signals
         self.phase = phase
@@ -135,6 +139,12 @@ class CalibrationPage:
             state["batch_available"] = True
         if self.batch is not None and self.phase == "batch":
             state["batch"] = self.batch.view()
+        if self.rank_preview is not None and self.batch is not None and self.phase == "batch":
+            service = self.batch.service
+            state["rank_preview"] = {
+                **self.rank_preview.view(),
+                "service": str(service.base_url), "model": service.model,
+            }
         if self.batch_summary is not None:
             state["batch_summary"] = self.batch_summary
         if self.preview is not None and self.phase == "preview":
@@ -231,6 +241,7 @@ class CalibrationPage:
             return 409, {"message": "请按当前删除记录重建片段库后再审查。", **self.state()}
         except (ActiveSnippetReadError, OSError, ValueError):
             return 409, {"message": "无法安全读取活动片段。", **self.state()}
+        self.ranking_attempted = False
         self.phase = "batch"
         return 200, self.state()
 
@@ -242,7 +253,7 @@ class CalibrationPage:
                 return None
         except (ActiveSnippetReadError, OSError, ValueError):
             pass
-        self.batch = self.batch_summary = None
+        self.batch = self.batch_summary = self.rank_preview = None
         self.pending_fact = None
         self.questions = []
         self.index = 0
@@ -280,9 +291,15 @@ class CalibrationPage:
         if changed := self._changed_batch():
             return changed
         pool = batch.choices if batch.choices is not None else batch.pool()
-        selection_message = ""
-        if data.rank and data.ids is not None:
+        if (
+            (data.rank and data.ids is not None)
+            or (data.rank_token is not None and not data.rank)
+            or (data.cancel_rank and (data.rank or data.ids is not None))
+        ):
             return 400, {"message": "请选择一种筛题方式。", **self.state()}
+        if data.cancel_rank:
+            self.rank_preview = None
+            return 200, self.state()
         if data.ids is not None:
             by_id = {f"q{i}": pair for i, pair in enumerate(pool, 1)}
             if len(set(data.ids)) != len(data.ids) or any(i not in by_id for i in data.ids):
@@ -299,21 +316,32 @@ class CalibrationPage:
             if batch.choices is None:
                 return 409, {"message": "请先查看待筛候选。", **self.state()}
             if self.ranking_attempted:
-                return 409, {"message": "本轮已尝试匿名筛题，可以手动选择。", **self.state()}
+                return 409, {"message": "本轮已尝试评分，可以手动选择。", **self.state()}
+            if data.rank_token is None:
+                try:
+                    preview = prepare_rank(batch, pool)
+                except (OSError, ValueError):
+                    return 409, {"message": "无法安全准备评分材料，请手动选择。", **self.state()}
+                if not preview.payloads:
+                    return 409, {"message": "没有可发送评分的题，请手动选择。", **self.state()}
+                self.rank_preview = preview
+                return 200, self.state()
+            preview = self.rank_preview
+            if preview is None or data.rank_token != preview.token:
+                return 409, {"message": "评分预览已失效。", **self.state()}
+            self.rank_preview = None
             self.ranking_attempted = True
             try:
                 selected = rank_questions(
-                    pool, batch.signals, self.provider_factory(), self.ledger,
+                    preview, self.provider_factory(), self.ledger, current=batch.current,
                 )
-            except (ProviderError, UsageLedgerError, ValueError) as error:
+            except (
+                ProviderError, UsageLedgerError, ActiveSnippetReadError, OSError, ValueError,
+            ) as error:
                 if changed := self._changed_batch():
                     return changed
-                return 502, {"message": question_failure_message(error), **self.state()}
-            if not selected:
-                selected = local_representative_questions(pool, batch.signals)
-                selection_message = (
-                    f"匿名筛选未选出题目，已在本机按场景保留 {len(selected)} 道代表题。"
-                )
+                message = question_failure_message(error) + " 本轮评分已停止，请手动选题。"
+                return 502, {"message": message, **self.state()}
         else:
             selected = pool
         if changed := self._changed_batch():
@@ -330,10 +358,8 @@ class CalibrationPage:
         batch.waiting.clear()
         self.candidates = [candidate for candidate, _ in selected]
         self.questions = [question for _, question in selected]
-        status, state = self._question_state()
-        if selection_message:
-            state["message"] = selection_message
-        return status, state
+        self.rank_preview = None
+        return self._question_state()
 
     def _question_state(self) -> tuple[int, dict]:
         if not self.questions:

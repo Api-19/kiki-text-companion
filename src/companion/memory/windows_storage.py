@@ -21,6 +21,7 @@ _PTR_REF = c.POINTER(_PTR)
 _SYSTEM = "S-1-5-18"
 _ADMINISTRATORS = "S-1-5-32-544"
 _CREATOR_OWNER = "S-1-3-0"
+_OWNER_RIGHTS = "S-1-3-4"
 _READ_CONTROL = 0x20000
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -220,7 +221,9 @@ class WindowsPrivateFiles:
                     raise c.WinError(c.get_last_error())
                 if not control.value & _DACL_PROTECTED:
                     raise ValueError("memory directory ACL must be protected")
-            allowed = {self._user, _SYSTEM, _ADMINISTRATORS}
+            # OWNER RIGHTS delegates to this object's owner, verified above.
+            # It cannot satisfy the explicit user grant required for memory directories.
+            allowed = {self._user, _SYSTEM, _ADMINISTRATORS, _OWNER_RIGHTS}
             full_user_access = False
             for index in range(_Acl.from_address(acl.value).count):
                 address = _PTR()

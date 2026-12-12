@@ -77,4 +77,4 @@ textarea {
 }
 
 #batch-finish { margin-top: 16px; }
-#preview pre, #batch-windows pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#preview pre, #batch-windows pre, #rank-material { white-space: pre-wrap; overflow-wrap: anywhere; }

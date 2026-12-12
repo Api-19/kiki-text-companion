@@ -220,6 +220,9 @@ function renderPreview(preview) {
 }
 
 function clearBatch() {
+  byId("rank-preview").hidden = true;
+  byId("rank-material").textContent = "";
+  byId("rank-summary").textContent = "";
   batchReview.hidden = true;
   batchWindows.replaceChildren();
   batchChoices.replaceChildren();
@@ -290,6 +293,15 @@ function render(data) {
     renderPreview(data.preview);
   } else if (data.phase === "batch") {
     renderBatch(data.batch);
+    if (data.rank_preview) {
+      const preview = data.rank_preview;
+      byId("batch-review").hidden = true;
+      byId("rank-preview").hidden = false;
+      byId("rank-summary").textContent =
+        `${preview.service} · ${preview.model} · ${preview.requests.length} 次调用，可能计费。` +
+        `有 ${preview.excluded} 道题仅可手动选择。`;
+      byId("rank-material").textContent = JSON.stringify(preview.requests, null, 2);
+    }
   } else if (data.phase === "active") {
     renderQuestion();
   } else if (data.phase === "ready") {
@@ -355,6 +367,12 @@ byId("batch-finish").addEventListener("click", () => perform(async () => {
 }));
 byId("batch-rank").addEventListener("click", () => perform(async () => {
   render(await request("/batch/finish", {rank: true}));
+}));
+byId("rank-confirm").addEventListener("click", () => perform(async () => {
+  render(await request("/batch/finish", {rank: true, rank_token: state.rank_preview.token}));
+}));
+byId("rank-cancel").addEventListener("click", () => perform(async () => {
+  render(await request("/batch/finish", {cancel_rank: true}));
 }));
 byId("batch-manual").addEventListener("click", () => perform(async () => {
   const ids = Array.from(batchChoices.querySelectorAll("input:checked"), input => input.value);
